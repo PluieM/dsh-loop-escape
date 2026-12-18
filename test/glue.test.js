@@ -87,6 +87,37 @@ test('enabled=false 不注册任何工具、规则段或监听器', () => {
   assert.equal(fake.listeners.size, 0)
 })
 
+test('冷启动时序：tools/systemPrompt 服务晚于插件提供时经 ctx.inject 子 fiber 仍完成注册', () => {
+  const fake = makeFakeCtx()
+  const deps = makeFakeDefiner()
+  const injected = new Map()
+  const cleanups = []
+  fake.ctx.inject = (names, callback) => {
+    for (const name of names) {
+      injected.set(name, { names, callback, services: new Map() })
+    }
+    return { uid: 1 }
+  }
+  // 首次 apply 时两个服务都还没提供：不得抛错，也不得注册任何东西
+  assert.doesNotThrow(() => createPlugin(deps).apply(fake.ctx, normalizeConfig({ mode: 'report' })))
+  assert.equal(fake.tools.size, 0)
+  assert.equal(fake.sections.size, 0)
+  assert.deepEqual([...injected.keys()].sort(), ['systemPrompt', 'tools'])
+  // 服务稍后就绪：Cordis 会用带该服务的子 ctx 重新调用注入回调
+  for (const [name, entry] of injected) {
+    const childCtx = {
+      ...fake.ctx,
+      get(service) { return service === name ? fake.ctx[service] : undefined },
+    }
+    const result = entry.callback(childCtx)
+    if (typeof result === 'function') cleanups.push(result)
+  }
+  assert.ok(fake.tools.get('loop_escape_report'), 'tools 就绪后应注册报告工具')
+  assert.ok(fake.sections.get('loop-escape:rules'), 'systemPrompt 就绪后应注册规则段')
+  assert.match(fake.sections.get('loop-escape:rules').text(), /收敛规则/)
+  for (const dispose of cleanups) dispose()
+})
+
 test('注册报告工具、常驻规则段与核心监听器；observe（旧名 shadow）仍注入常驻规则段且 pre-step 不注入检查点消息', async () => {
   const h = await setup({ config: { mode: 'observe' } })
   try {

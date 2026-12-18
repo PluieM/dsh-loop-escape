@@ -1,11 +1,12 @@
 {
   "name": "dsh-loop-escape",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "跳出循环：面向实现类长任务的收敛规则与进展检查点 Host 插件（默认仅观测）",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./client": "./lib/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -21,13 +22,23 @@
   ],
   "scripts": {
     "test": "node --test --experimental-test-isolation=none test/",
-    "check": "node --check lib/config.js && node --check lib/delivery.js && node --check lib/report.js && node --check lib/core.js && node --check lib/i18n.js && node --check lib/host-runtime.js && node --check lib/glue.js && node --check lib/index.js",
+    "check": "node --check lib/config.js && node --check lib/schema.js && node --check lib/client.js && node --check lib/delivery.js && node --check lib/report.js && node --check lib/core.js && node --check lib/i18n.js && node --check lib/host-runtime.js && node --check lib/glue.js && node --check lib/index.js",
     "pack": "npm pack --dry-run"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
     }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": ">=3.18.5 <4.0.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.5"
   },
   "engines": {
     "node": ">=22.19.0",

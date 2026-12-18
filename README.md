@@ -1,6 +1,6 @@
 # dsh-loop-escape（跳出循环插件）
 
-面向 DSH 实现类长任务的 Host 插件：用常驻规则降低调查空转概率，并用步骤级检查点要求模型结构化自检；必要时暂停自动推进、把控制交还用户。默认 `mode: observe`（观察）：只记录步骤与将触发的检查点/暂停，不进入检查点、不注入检查点消息、不暂停；提示词层（常驻规则段与压缩后提醒）按独立开关生效。包为自包含 ESM 实现，运行时仅使用 Node.js 内置模块，不依赖任何第三方或宿主包静态导入。
+面向 DSH 实现类长任务的插件：用常驻规则降低调查空转概率，并用步骤级检查点要求模型结构化自检；必要时暂停自动推进、把控制交还用户。默认 `mode: observe`（观察）：只记录步骤与将触发的检查点/暂停，不进入检查点、不注入检查点消息、不暂停；提示词层（常驻规则段与压缩后提醒）按独立开关生效。Host 侧为 ESM 实现，运行时核心只使用 Node.js 内置模块，另以 peer 依赖方式使用宿主提供的 `@deepseek-ai/schemastery` 声明配置 schema；浏览器侧提供可选的配置界面（`lib/client.js`，由 DSH Web 客户端加载，无需单独构建）。
 
 ## 它做什么
 
@@ -19,12 +19,27 @@
 
 `enabled: false` 不注册任何工具、提示词段或监听器。`telemetry` 不生效：本插件不发起远程上报。
 
+## 配置界面
+
+在 DSH 0.3.0-rc.4 及以上版本的 Web 界面中提供两个入口，读写同一份配置：
+
+- **设置 → 跳出循环**：在设置面板一层直达的配置分区（`settings.section` 槽位）。
+- **插件管理器 → 跳出循环 → 配置**：插件行详情页的配置页（`plugins.row.config` 槽位）。
+
+界面按五组展示：运行模式、检查点与步数阈值、暂停条件、豁免与交付/忽略路径、提示词与语言。所有文案提供中英文（跟随宿主界面语言）；数值字段在保存前校验为正整数或非负整数并就地提示错误；交付路径与忽略路径按每行一项编辑。保存写入当前 profile 的 `cordis.patch.yml` 顶层覆盖项（由 DSH `settings` 服务完成），可随时点击「还原」丢弃草稿。
+
+- 可编辑字段（`mode`、六个步数/阈值数值、四个暂停开关、`exemptKinds`、`deliverableRoots`、`ignoredRoots`、`maxHashFileBytes`、`prompt`、`ui`）逐个声明为 schemastery `.volatile()`：保存后原地更新，不重启插件，下一次回调即读取新值。
+- `enabled` 是普通字段，不在配置表单中：请在配置文件（插件行 `config.enabled`）中修改；插件管理器的行开关控制整个插件是否运行（停用后不加载，启用后仍受 `config.enabled` 约束）。两者作用不同：`config.enabled: false` 时仅打开行开关不会恢复注册，需要把配置中的 `enabled` 改回 `true`。
+- `telemetry` 恒不生效，不在表单中提供开关。
+- 表单走 DSH 自带配置表单通道（`configForms`），需要 DSH 0.3.0-rc.4+；旧版本宿主只会运行 Host 侧功能，不显示配置界面。
+
 ## 安装与配置
 
 - 宿主兼容范围：`engines.dsh: ">=0.3.0-rc.4 <0.4.0"`。已在 DSH 0.3.0-rc.4 上通过 tarball 安装验证：常驻规则段进入系统提示，`loop_escape_report` 可在真实会话中调用（含 `run_code` PTC 嵌套调用），无效报告返回结构化错误；其余运行时分支见下文“测试状态”。
 - 打包：在仓库根目录执行 `npm pack --dry-run` 检查发布文件。
-- 安装：在 DSH 插件管理器中对本包执行 `install_bundle`（需要审批），或在 profile 的 `cordis.patch.yml` 中按 `cordis.patch.yml` 示例增加 `loop-escape` 行。
+- 安装：在 DSH 插件管理器中对本包执行 `install_bundle`（需要审批），或在 profile 的 `cordis.patch.yml` 中按 `cordis.patch.yml` 示例增加 `loop-escape` 行。插件详情页由 `locale/*.json` 的 `meta.detail` 指向 `docs/DETAIL.md`（两份文档均已纳入版本控制与 npm 包）。
 - 首先保持 `mode: observe` 观察；确认无误后切 `report` 查看报告合规率与本应暂停统计，再切 `enforce`。旧名 `shadow`/`audit`/`active` 仍兼容（自动映射并告警），建议改用新名。通过插件管理器安装后，可在插件管理器中停用或卸载。
+- 未安装界面或偏好手写配置时，可直接编辑 `cordis.patch.yml` 或 profile 的 `cordis.patch.yml` 覆盖项；旧配置中不合法的字段会由 `normalizeConfig` 容错回退默认值并在日志告警，不会被 schema 拒绝导致插件无法激活。
 - 全部配置键与默认值见 [配置说明](docs/DETAIL.md#配置说明)；常用：`deliverableRoots`（建议显式列出实际交付目录）、`ignoredRoots`、`firstCheckpointSteps`、`repeatIntervalSteps`、`maxStepsPerTurn`、`maxCheckpointsPerTurn`、`maxBarrenCheckpoints`、`noProgressPauseAfter`、`prompt.rules`、`prompt.rulesText`、`prompt.postCompactionReminder`、`ui.language`。
 
 ## 用户指令
@@ -38,10 +53,10 @@
 
 ## 测试状态
 
-- 自动化测试：`npm test` 共 35 项通过（核心状态机 24 项、宿主胶水 11 项，含旧模式名兼容映射、PTC 报告回归、交付哈希/回滚、goal 暂停时序、压缩提醒等）；`npm run check` 全模块 `node --check` 通过。
+- 自动化测试：`npm test` 共 93 项通过（核心状态机 24 项、宿主胶水 12 项、配置 schema 与 volatile 热更新 11 项、客户端配置界面 46 项；含旧模式名兼容映射、非法容器类型容错、冷启动依赖注入注册回归、PTC 报告回归、交付哈希/回滚、goal 暂停时序、压缩提醒、配置草稿校验/保存流程、多实例 DOM id 唯一与并发提交防护等）；`npm run check` 全模块 `node --check` 通过。
 - 已在 DSH 0.3.0-rc.4 上验证：tarball 安装（`install_bundle`）成功且插件 `fiberPhase='active'`；`loop_escape_report` 的正常/非法参数行为与常驻规则段注入已确认。
 - 已在 DSH 0.3.0-rc.4 上验证 `report` 与 `enforce`：`report` 在真实会话的检查点步骤注入来源为 `loop-escape` 的规则消息，提交报告后只记录不暂停；`enforce` 在缺报检查点中止当前轮（`turn/end` 为 `aborted/hook: loop-escape-paused: ...`）。
-- 仍未端到端验证：goal 自动轮的 `goals.pause` 交互、上下文压缩后的提醒、用户问答恢复事件、重启后的日志重建与写入归属；这些分支由单元测试或静态代码覆盖。
+- 仍未端到端验证：goal 自动轮的 `goals.pause` 交互、上下文压缩后的提醒、用户问答恢复事件、重启后的日志重建与写入归属；这些分支由单元测试或静态代码覆盖。配置界面目前仅完成源码静态核对、模块语法检查、纯逻辑单测与最小 React hooks 渲染冒烟，尚未在实际 DSH Web 页面中目视验证加载、双主题样式与真实写盘/冲突提示。
 
 ## 已知边界
 
