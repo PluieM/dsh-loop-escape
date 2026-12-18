@@ -1,0 +1,44 @@
+{
+  "name": "dsh-loop-escape",
+  "version": "0.1.1",
+  "description": "跳出循环：面向实现类长任务的收敛规则与进展检查点 Host 插件（默认仅观测）",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/",
+    "locale/*.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "docs/",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test --experimental-test-isolation=none test/",
+    "check": "node --check lib/config.js && node --check lib/delivery.js && node --check lib/report.js && node --check lib/core.js && node --check lib/i18n.js && node --check lib/host-runtime.js && node --check lib/glue.js && node --check lib/index.js",
+    "pack": "npm pack --dry-run"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.3.0-rc.4 <0.4.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "loop-escape",
+    "convergence",
+    "checkpoint"
+  ],
+  "license": "MIT"
+}

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Loop escape">
+  <title>Loop escape</title>
+  <rect width="64" height="64" rx="14" fill="#1c2230"/>
+  <path d="M20 38a14 14 0 1 1 9 13" fill="none" stroke="#7aa2ff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M25 50l5 1-1-5" fill="none" stroke="#7aa2ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M32 22v15m0 0l-6-6m6 6l6-6" fill="none" stroke="#ffd166" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

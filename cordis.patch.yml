@@ -1,0 +1,29 @@
+# dsh-loop-escape 的 Loader 行示例。
+# 默认 observe 仅观测；确认后再逐级切到 report（只收报告）/ enforce（执行暂停）。
+- insert:
+    - id: loop-escape
+      name: dsh-loop-escape
+      config:
+        enabled: true
+        mode: observe
+        firstCheckpointSteps: 20
+        repeatIntervalSteps: 10
+        maxStepsPerTurn: 120
+        maxCheckpointsPerTurn: 8
+        maxBarrenCheckpoints: 4
+        noProgressPauseAfter: 2
+        pauseOnMissedCommitment: true
+        pauseOnMissingReport: true
+        pauseOnNeedUser: true
+        pauseGoalRounds: true
+        exemptKinds: [research, readonly, debug]
+        deliverableRoots: []
+        ignoredRoots: [_sandbox, node_modules, target, .git, dist, build, __pycache__, .venv, coverage, .pytest_cache, '*.tsbuildinfo', '*.lock']
+        maxHashFileBytes: 1048576
+        prompt:
+          rules: true
+          rulesText: null
+          postCompactionReminder: true
+        ui:
+          language: auto
+        telemetry: false
