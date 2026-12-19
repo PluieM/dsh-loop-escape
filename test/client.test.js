@@ -142,9 +142,24 @@ test('__internals.DEFAULTS 与宿主 lib/config.js 的 DEFAULTS 逐项一致', (
   assert.equal(DEFAULTS.telemetry, undefined)
 })
 
+test('DEFAULTS 字段集合与宿主 DEFAULTS 精确对齐（parity，仅排除 enabled 与 telemetry）', () => {
+  const hostKeys = Object.keys(HOST_DEFAULTS).sort()
+  const clientKeys = Object.keys(DEFAULTS).sort()
+  assert.deepEqual(
+    clientKeys,
+    hostKeys.filter((key) => key !== 'enabled' && key !== 'telemetry'),
+    '客户端 DEFAULTS 必须覆盖宿主除 enabled / telemetry 外的全部字段',
+  )
+  for (const key of clientKeys) {
+    assert.deepEqual(DEFAULTS[key], HOST_DEFAULTS[key], `DEFAULTS.${key} 应与宿主完全一致`)
+  }
+  // 宿主多出的字段只能是表单不编辑的 enabled 与 telemetry
+  assert.deepEqual(hostKeys.filter((key) => !Object.hasOwn(DEFAULTS, key)), ['enabled', 'telemetry'])
+})
+
 test('normalizeDraft 默认值与空输入', () => {
   const draft = normalizeDraft(undefined)
-  assert.equal(draft.mode, 'observe')
+  assert.equal(draft.mode, 'report')
   assert.equal(draft.firstCheckpointSteps, '20')
   assert.equal(draft.repeatIntervalSteps, '10')
   assert.equal(draft.maxStepsPerTurn, '120')
@@ -166,12 +181,13 @@ test('normalizeDraft 兼容旧模式名并回退未知值', () => {
   assert.equal(normalizeDraft({ mode: 'shadow' }).mode, 'observe')
   assert.equal(normalizeDraft({ mode: 'audit' }).mode, 'report')
   assert.equal(normalizeDraft({ mode: 'active' }).mode, 'enforce')
+  assert.equal(normalizeDraft({ mode: 'observe' }).mode, 'observe')
   assert.equal(normalizeDraft({ mode: 'report' }).mode, 'report')
   assert.equal(normalizeDraft({ mode: ' enforce ' }).mode, 'enforce')
-  assert.equal(normalizeDraft({ mode: 'bogus' }).mode, 'observe')
-  assert.equal(normalizeDraft({ mode: 42 }).mode, 'observe')
-  assert.equal(normalizeDraft({ mode: 'constructor' }).mode, 'observe')
-  assert.equal(normalizeDraft({ mode: '__proto__' }).mode, 'observe')
+  assert.equal(normalizeDraft({ mode: 'bogus' }).mode, 'report')
+  assert.equal(normalizeDraft({ mode: 42 }).mode, 'report')
+  assert.equal(normalizeDraft({ mode: 'constructor' }).mode, 'report')
+  assert.equal(normalizeDraft({ mode: '__proto__' }).mode, 'report')
 })
 
 test('normalizeDraft 非法数值回退默认、合法数值转字符串', () => {
@@ -343,7 +359,7 @@ test('cloneDraft 深拷贝，sameDraft 稳定比较', () => {
   assert.deepEqual(draft.exemptKinds, ['research', 'readonly', 'debug'])
   assert.equal(draft.ui.language, 'auto')
   assert.equal(sameDraft(draft, cloneDraft(draft)), true)
-  assert.equal(sameDraft(draft, { ...draft, mode: 'report' }), false)
+  assert.equal(sameDraft(draft, { ...draft, mode: 'observe' }), false)
   assert.equal(sameDraft({ b: 1, a: [{ y: 1, x: 2 }] }, { a: [{ x: 2, y: 1 }], b: 1 }), true)
   assert.equal(sameDraft({ a: [1, 2] }, { a: [2, 1] }), false)
 })
@@ -499,7 +515,7 @@ function readyForm(overrides = {}) {
     state: {
       status: 'ready',
       value: {
-        mode: 'observe', firstCheckpointSteps: 20, repeatIntervalSteps: 10, maxStepsPerTurn: 120,
+        mode: 'report', firstCheckpointSteps: 20, repeatIntervalSteps: 10, maxStepsPerTurn: 120,
         maxCheckpointsPerTurn: 8, maxBarrenCheckpoints: 4, noProgressPauseAfter: 2,
         pauseOnMissedCommitment: true, pauseOnMissingReport: true, pauseOnNeedUser: true, pauseGoalRounds: true,
         exemptKinds: ['research', 'readonly', 'debug'],
@@ -560,6 +576,49 @@ test('RuleForm summary 视图只渲染一句话', () => {
   const text = collectText(output).join(' ')
   assert.equal(text, b.UI_zh.summary)
   assert.ok(!collectTypes(output).includes('form'))
+})
+
+test('修订后的提示文案 zh / en 同步且不夸大（阈值单位、保存失败、忽略目录、语言选择）', () => {
+  const zh = bundle.UI_zh
+  const en = bundle.UI_en
+  // thresholdsHint：前四项按模型步骤计，后两项分别按连续检查点与 no_progress 报告计
+  for (const key of ['firstCheckpointSteps', 'repeatIntervalSteps', 'maxStepsPerTurn', 'maxCheckpointsPerTurn', 'maxBarrenCheckpoints', 'noProgressPauseAfter']) {
+    assert.ok(zh.thresholdsHint.includes(key), `thresholdsHint 应说明 ${key} 的计量口径`)
+    assert.ok(en.thresholdsHint.includes(key), `thresholdsHint(en) 应说明 ${key} 的计量口径`)
+  }
+  assert.match(zh.thresholdsHint, /模型步骤/)
+  assert.match(zh.thresholdsHint, /检查点/)
+  assert.match(zh.thresholdsHint, /no_progress/)
+  assert.doesNotMatch(zh.thresholdsHint, /单位均为模型步骤/)
+  assert.match(en.thresholdsHint, /model steps/)
+  assert.match(en.thresholdsHint, /checkpoints/)
+  assert.match(en.thresholdsHint, /no_progress/)
+  assert.doesNotMatch(en.thresholdsHint, /All six values are positive integers measured in model steps/)
+  // saveFailed：通用描述保存被拒或配置已更新，不再断言必然是其他改动；与 saveRejected 区分
+  assert.match(zh.saveFailed, /保存被拒或配置已更新/)
+  assert.doesNotMatch(zh.saveFailed, /已被其他改动更新/)
+  assert.match(zh.saveFailed, /还原后重试/)
+  assert.match(en.saveFailed, /rejected or the configuration was updated/i)
+  assert.doesNotMatch(en.saveFailed, /changed elsewhere/)
+  assert.notEqual(zh.saveFailed, zh.saveRejected)
+  assert.notEqual(en.saveFailed, en.saveRejected)
+  // ignoredRootsHint：.loop_escape 也始终排除
+  assert.match(zh.ignoredRootsHint, /\.loop-escape/)
+  assert.match(zh.ignoredRootsHint, /\.loop_escape/)
+  assert.match(en.ignoredRootsHint, /\.loop-escape/)
+  assert.match(en.ignoredRootsHint, /\.loop_escape/)
+  // languageHint：auto 依据最近真实用户消息
+  assert.match(zh.languageHint, /最近真实用户消息/)
+  assert.match(en.languageHint, /most recent real user message/)
+  // 默认模式文案：默认 report 收报告不暂停，observe 仅在显式选择时生效
+  assert.match(zh.summary, /默认 report/)
+  assert.match(zh.summary, /不暂停/)
+  assert.match(en.summary, /report by default/i)
+  assert.match(en.summary, /without pausing/i)
+  assert.match(zh.modeHint, /默认 report/)
+  assert.match(en.modeHint, /report is the default/i)
+  assert.match(zh.modeReport, /默认/)
+  assert.match(en.modeReport, /default/i)
 })
 
 test('RuleForm 缺 form / state / mutate 时显示可用性提示', () => {
@@ -637,11 +696,11 @@ test('初始值与占位提示按字段渲染', () => {
   assert.equal(rulesText.props.value, '')
   assert.equal(rulesText.props.placeholder, bundle.UI_zh.rulesTextPlaceholder)
   const mode = findNodes(output, (node) => node.type === 'select' && node.props.id === resolveId(output, 'dle-mode'))[0]
-  assert.equal(mode.props.value, 'observe')
+  assert.equal(mode.props.value, 'report')
   const options = findNodes(output, (node) => node.type === 'option').map((node) => node.props.value)
   assert.deepEqual(options, ['observe', 'report', 'enforce', 'auto', 'zh', 'en'])
   const text = collectText(output).join(' ')
-  assert.ok(text.includes(bundle.UI_zh.modeDetailObserve))
+  assert.ok(text.includes(bundle.UI_zh.modeDetailReport))
   assert.ok(text.includes(bundle.UI_zh.enabledNote))
   assert.ok(text.includes('1048576'))
 })
@@ -702,12 +761,12 @@ test('writable=false 时显示只读提示并禁用全部控件', () => {
 
 test('切换 mode 后详情与选中值随选择更新', () => {
   const { first, render } = mountLive(readyForm())
-  assert.ok(collectText(first).join(' ').includes(bundle.UI_zh.modeDetailObserve))
-  byId(first, 'dle-mode').props.onChange({ target: { value: 'report' } })
+  assert.ok(collectText(first).join(' ').includes(bundle.UI_zh.modeDetailReport))
+  byId(first, 'dle-mode').props.onChange({ target: { value: 'observe' } })
   let output = render()
-  assert.equal(byId(output, 'dle-mode').props.value, 'report')
-  assert.ok(collectText(output).join(' ').includes(bundle.UI_zh.modeDetailReport))
-  assert.ok(!collectText(output).join(' ').includes(bundle.UI_zh.modeDetailObserve))
+  assert.equal(byId(output, 'dle-mode').props.value, 'observe')
+  assert.ok(collectText(output).join(' ').includes(bundle.UI_zh.modeDetailObserve))
+  assert.ok(!collectText(output).join(' ').includes(bundle.UI_zh.modeDetailReport))
   byId(output, 'dle-mode').props.onChange({ target: { value: 'enforce' } })
   output = render()
   assert.ok(collectText(output).join(' ').includes(bundle.UI_zh.modeDetailEnforce))
@@ -860,22 +919,24 @@ test('保存被拒绝（accepted=false）显示 saveFailed 且保持草稿与 di
   let calls = 0
   form.mutate = async () => { calls += 1; return false }
   const { first, render, b } = mountLive(form)
-  byId(first, 'dle-mode').props.onChange({ target: { value: 'report' } })
+  byId(first, 'dle-mode').props.onChange({ target: { value: 'enforce' } })
   let output = render()
   await submit(output)
   output = render()
   const msg = findNodes(output, (node) => node.props && node.props.role === 'alert')[0]
   assert.ok(msg, '拒绝应以 alert 提示')
   assert.equal(collectText(msg).join(' '), b.UI_zh.saveFailed)
+  assert.match(collectText(msg).join(' '), /保存被拒或配置已更新/)
+  assert.doesNotMatch(collectText(msg).join(' '), /已被其他改动更新/)
   assert.match(collectText(msg).join(' '), /还原/)
-  assert.equal(byId(output, 'dle-mode').props.value, 'report', '草稿保留')
+  assert.equal(byId(output, 'dle-mode').props.value, 'enforce', '草稿保留')
   assert.equal(msg.props['aria-live'], 'assertive')
   const save = findButtons(output, 'submit')[0]
   assert.equal(save.props.disabled, false, 'busy 已解除且仍 dirty 可再次保存')
   // 还原后清除错误消息并回到基线
   findButtons(output, 'button')[0].props.onClick()
   output = render()
-  assert.equal(byId(output, 'dle-mode').props.value, 'observe')
+  assert.equal(byId(output, 'dle-mode').props.value, 'report')
   assert.equal(findNodes(output, (node) => node.props && node.props.role === 'alert').length, 0)
   assert.equal(findNodes(output, (node) => String(node.props?.className || '').includes('dle-message')).length, 1, '消息节点应常驻')
   assert.equal(findNodes(output, (node) => node.props && node.props['aria-live'] && collectText(node).join('') !== '').length, 1)
@@ -903,7 +964,7 @@ test('保存进行中 busy 禁用保存与还原，重复提交不再触发 muta
   let calls = 0
   form.mutate = () => { calls += 1; return new Promise((resolve) => { resolveMutate = resolve }) }
   const { first, render, b } = mountLive(form)
-  byId(first, 'dle-mode').props.onChange({ target: { value: 'report' } })
+  byId(first, 'dle-mode').props.onChange({ target: { value: 'enforce' } })
   let output = render()
   await submit(output)
   output = render()
@@ -918,6 +979,48 @@ test('保存进行中 busy 禁用保存与还原，重复提交不再触发 muta
   await new Promise((resolve) => setImmediate(resolve))
   output = render()
   assert.ok(collectText(output).join(' ').includes(b.UI_zh.saved))
+})
+
+test('保存 resolve 后宿主下一 tick 才推新快照：立即渲染不回退旧值，收到新快照后再对齐', async () => {
+  const sent = []
+  const form = readyForm()
+  let pendingSave = null
+  form.mutate = (ops, revision) => {
+    sent.push({ ops, revision })
+    return new Promise((resolve) => { pendingSave = { resolve, ops, revision } })
+  }
+  const { first, render, b } = mountLive(form)
+  byId(first, 'dle-mode').props.onChange({ target: { value: 'enforce' } })
+  let output = render()
+  findNodes(output, (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].revision, 3)
+  // mutate 已成功 resolve，但宿主 form.state 尚未推进，仍是旧 revision=3 与旧值
+  pendingSave.resolve(true)
+  await Promise.resolve()
+  await Promise.resolve()
+  output = render()
+  assert.equal(byId(output, 'dle-mode').props.value, 'enforce', 'resolve 后不得用旧快照回退草稿')
+  assert.ok(collectText(output).join(' ').includes(b.UI_zh.saved), '已提示保存成功')
+  assert.equal(byId(output, 'dle-pauseGoalRounds').props.disabled, false, '保存成功后不再 dirty，可继续编辑')
+  // 下一 tick 宿主推来新快照：revision 前进到 4，值对齐为已提交值
+  form.state = { ...form.state, revision: 4, value: pendingSave.ops[0].value }
+  output = render()
+  assert.equal(byId(output, 'dle-mode').props.value, 'enforce')
+  assert.ok(collectText(output).join(' ').includes(b.UI_zh.saved))
+  // 再编辑并保存应使用新快照 revision=4
+  byId(output, 'dle-pauseGoalRounds').props.onChange({ target: { checked: false } })
+  output = render()
+  findNodes(output, (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].revision, 4, '收到新快照后应以新 revision 提交')
+  pendingSave.resolve(true)
+  await Promise.resolve()
+  await Promise.resolve()
+  output = render()
+  assert.equal(byId(output, 'dle-pauseGoalRounds').props.checked, false)
 })
 
 test('RuleFormSection 通过 useConfigForm 取快照并透传 mutate 渲染完整表单', async () => {
@@ -971,6 +1074,57 @@ test('RuleFormSection 缺 hooks 或 mutate 时给出提示而不抛错', () => {
   }
 })
 
+test('RuleFormSection 缺 useConfigForm 时直接渲染提示且不调用任何 hook', () => {
+  /** 严格运行时会记录 hook 调用；缺 useConfigForm 时应直接渲染提示，不触碰任何 hook。 */
+  const rt = createRuntime()
+  const hookCalls = []
+  const strictReact = {
+    ...rt.React,
+    useState(initial) { hookCalls.push('useState'); return rt.React.useState(initial) },
+    useEffect(fn, deps) { hookCalls.push('useEffect'); return rt.React.useEffect(fn, deps) },
+    useRef(initial) { hookCalls.push('useRef'); return rt.React.useRef(initial) },
+  }
+  const { section } = loadBundle(strictReact)
+  const props = { t: realT(bundle.UI_zh), mutate: async () => true }
+  let output = rt.render(rt.React.createElement(section, props))
+  for (let i = 0; i < 3; i += 1) { rt.flush(); output = rt.render(rt.React.createElement(section, props)) }
+  assert.equal(hookCalls.length, 0, '缺 useConfigForm 时不调用任何 hook')
+  const text = collectText(output).join(' ')
+  assert.ok(text.includes(bundle.UI_zh.settingsTitle))
+  assert.ok(text.includes(bundle.UI_zh.settingsHint))
+  assert.ok(text.includes(bundle.UI_zh.unavailable), '缺 useConfigForm 时给出不可用提示')
+  assert.equal(findNodes(output, (node) => node.type === 'form').length, 0, '不应渲染表单')
+})
+
+test('RuleFormSection 正常渲染子组件时 Hook 顺序稳定', () => {
+  const rt = createRuntime()
+  const hookCalls = []
+  const strictReact = {
+    ...rt.React,
+    useState(initial) { hookCalls.push('useState'); return rt.React.useState(initial) },
+    useEffect(fn, deps) { hookCalls.push('useEffect'); return rt.React.useEffect(fn, deps) },
+    useRef(initial) { hookCalls.push('useRef'); return rt.React.useRef(initial) },
+  }
+  const { section } = loadBundle(strictReact)
+  const snapshot = readyForm().state
+  let hookCallsInUseConfigForm = 0
+  const props = {
+    t: realT(bundle.UI_zh),
+    mutate: async () => true,
+    useConfigForm: (selector) => { hookCallsInUseConfigForm += 1; return selector(snapshot) },
+  }
+  let output = rt.render(rt.React.createElement(section, props))
+  for (let i = 0; i < 4; i += 1) { rt.flush(); output = rt.render(rt.React.createElement(section, props)) }
+  // 子组件 hooks 顺序：useConfigForm 一次后进入 RuleFormPage（4 个 state + 2 个 ref + 1 个 effect）
+  assert.equal(hookCallsInUseConfigForm, 5, '每次渲染恰好调用一次 useConfigForm')
+  assert.ok(hookCalls.length >= 7, '子组件内应完成 RuleFormPage 的 hook 调用')
+  assert.deepEqual(hookCalls.slice(0, 4), ['useState', 'useState', 'useState', 'useState'], '先执行四个 state hook')
+  assert.ok(hookCalls.includes('useEffect'), '应执行 effect hook')
+  const text = collectText(output).join(' ')
+  assert.ok(text.includes(bundle.UI_zh.settingsTitle))
+  assert.equal(findNodes(output, (node) => node.type === 'form').length, 1)
+})
+
 /** 记录创建与移除的样式节点；append 后把 parentNode 指向 head。 */
 function makeFakeDocument() {
   const head = {
@@ -1010,12 +1164,68 @@ test('installStyles 幂等注入 style#dsh-loop-escape-style 且可经 effect �
     assert.equal(style.attributes['data-plugin'], 'dsh-loop-escape')
     assert.equal(style.textContent, bundle.__internals.CSS)
     assert.equal(disposers.length, 2, 'locale 与 styles 各应产生一个清理函数')
-    // 重复 apply 复用已有节点，不重复插入（第二次 installStyles 返回空清理）
+    // 重复 apply 复用已有节点，不重复插入；引用计数 +1
     bundle.apply(ctx)
     assert.equal(doc.head.children.length, 1)
-    // 清理函数执行后 style 节点被移除
+    assert.equal(disposers.length, 4)
+    // 第一次清理只减少自己的计数，节点仍被第二次 apply 持有
+    disposers[1]()
+    assert.equal(doc.head.children.length, 1, '只清理一次时节点应保留')
+    // 重复调用同一清理函数不应把计数减到负数
+    disposers[1]()
+    assert.equal(doc.head.children.length, 1, '重复调用同一清理函数只减一次')
+    // 第二次清理使计数归零，节点被移除
+    disposers[3]()
+    assert.equal(doc.head.children.length, 0)
+    // 归零后再调用也不抛错、不再改动
+    assert.doesNotThrow(() => disposers[3]())
+    assert.equal(doc.head.children.length, 0)
+  } finally {
+    if (previous === undefined) delete globalThis.document
+    else globalThis.document = previous
+  }
+})
+
+test('installStyles 计数归零后可重新安装，且只移除自己创建的节点', () => {
+  const previous = globalThis.document
+  const { doc } = makeFakeDocument()
+  globalThis.document = doc
+  try {
+    const disposers = []
+    const ctx = {
+      effect: (factory) => { const result = factory(); disposers.push(result); return result },
+      locale: { register: () => () => {} },
+      slots: { inject: (_name, factory) => factory(), register: () => () => {} },
+    }
+    bundle.apply(ctx)
+    assert.equal(doc.head.children.length, 1)
+    const firstStyle = doc.head.children[0]
     disposers[1]()
     assert.equal(doc.head.children.length, 0)
+    // 归零后重新安装，得到新的样式节点与新的清理函数
+    bundle.apply(ctx)
+    assert.equal(doc.head.children.length, 1)
+    const secondStyle = doc.head.children[0]
+    assert.notEqual(secondStyle, firstStyle)
+    assert.equal(secondStyle.id, 'dsh-loop-escape-style')
+    // 已执行过的旧清理函数重复调用不影响重新安装的节点
+    disposers[1]()
+    assert.equal(doc.head.children.length, 1)
+    assert.equal(doc.head.children[0], secondStyle)
+    // 外部替换了同名节点：清理函数只移除自己创建的节点，不误删外部节点
+    doc.head.removeChild(secondStyle)
+    const foreign = doc.createElement('style')
+    foreign.id = 'dsh-loop-escape-style'
+    doc.head.append(foreign)
+    disposers[3]()
+    assert.equal(doc.head.children.length, 1, '外部同名节点不应被清理')
+    assert.equal(doc.head.children[0], foreign)
+    assert.equal(foreign.textContent, '')
+    // 外部同名节点存在时再次安装不接管、不复用也不删除它
+    bundle.apply(ctx)
+    assert.equal(doc.head.children.length, 1)
+    assert.equal(doc.head.children[0], foreign)
+    assert.equal(foreign.textContent, '')
   } finally {
     if (previous === undefined) delete globalThis.document
     else globalThis.document = previous
@@ -1085,10 +1295,10 @@ test('非 dirty 时采纳宿主新快照，保存后第二次编辑以新 revisi
   const { first, render } = mountLive(form)
   let output = first
   // 未做任何编辑时宿主推来新快照：应采纳其值作为新基线（直接改共享对象，模拟宿主镜像）
-  form.state = { ...form.state, revision: 7, value: { ...form.state.value, mode: 'report' } }
+  form.state = { ...form.state, revision: 7, value: { ...form.state.value, mode: 'enforce' } }
   output = render()
-  assert.equal(byId(output, 'dle-mode').props.value, 'report')
-  byId(output, 'dle-mode').props.onChange({ target: { value: 'enforce' } })
+  assert.equal(byId(output, 'dle-mode').props.value, 'enforce')
+  byId(output, 'dle-mode').props.onChange({ target: { value: 'observe' } })
   output = render()
   await submit(output)
   output = render()
@@ -1180,7 +1390,7 @@ test('同一 tick 连续两次 onSubmit 只触发一次 mutate，最终显示已
     return new Promise((resolve) => { release = resolve })
   }
   const { first, render, b } = mountLive(form)
-  byId(first, 'dle-mode').props.onChange({ target: { value: 'report' } })
+  byId(first, 'dle-mode').props.onChange({ target: { value: 'enforce' } })
   const output = render()
   const formNode = findNodes(output, (node) => node.type === 'form')[0]
   // 不重新 render，直接在同一份输出上连续提交两次
@@ -1194,7 +1404,7 @@ test('同一 tick 连续两次 onSubmit 只触发一次 mutate，最终显示已
   // 保存进行中调用还原应被忽略，草稿保持不变
   findButtons(mid, 'button')[0].props.onClick()
   mid = render()
-  assert.equal(byId(mid, 'dle-mode').props.value, 'report', '保存中还原应被忽略')
+  assert.equal(byId(mid, 'dle-mode').props.value, 'enforce', '保存中还原应被忽略')
   release(true)
   await new Promise((resolve) => setImmediate(resolve))
   const final = render()

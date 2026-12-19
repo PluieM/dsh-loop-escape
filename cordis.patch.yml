@@ -1,11 +1,11 @@
 # dsh-loop-escape 的 Loader 行示例。
-# 默认 observe 仅观测；确认后再逐级切到 report（只收报告）/ enforce（执行暂停）。
+# 默认 report（只收报告不暂停）：注入检查点并收集结构化报告，记录 wouldPause 统计但不暂停；enforce 才强制暂停；observe 为显式只观测模式。
 - insert:
     - id: loop-escape
       name: dsh-loop-escape
       config:
         enabled: true
-        mode: observe
+        mode: report
         firstCheckpointSteps: 20
         repeatIntervalSteps: 10
         maxStepsPerTurn: 120

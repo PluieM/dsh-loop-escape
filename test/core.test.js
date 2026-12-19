@@ -9,8 +9,9 @@ import fs from 'node:fs'
 import { normalizeConfig, auditConfig, DEFAULTS, MODES } from '../lib/config.js'
 import {
   createInitialState, reduce, isExempt, parseExemptKinds, INTERNAL, COMPACTION_NOTICE_SUMMARY,
-  PAUSE_HOOK_PREFIX, replay,
+  PAUSE_HOOK_PREFIX, replay, evidenceRefExists,
 } from '../lib/core.js'
+import * as coreModule from '../lib/core.js'
 import { inspectFileForProgress, EMPTY_HASH, isIgnoredPath, resolveDeliverableTarget } from '../lib/delivery.js'
 import { validateReport } from '../lib/report.js'
 
@@ -59,24 +60,25 @@ test('首次检查点为第 21 步：20 步无交付后 pending，接着检查�
   assert.equal(h.state.checkpointCount, 1)
 })
 
-test('模式名默认 observe，旧名映射到规范名；仅 enforce 设置 pendingPause', () => {
+test('模式名默认 report，旧名映射到规范名；仅 enforce 设置 pendingPause', () => {
   assert.deepEqual(MODES, ['observe', 'report', 'enforce'])
-  assert.equal(DEFAULTS.mode, 'observe')
+  assert.equal(DEFAULTS.mode, 'report')
   const cases = { shadow: 'observe', audit: 'report', active: 'enforce' }
   for (const [legacy, canonical] of Object.entries(cases)) {
     assert.equal(normalizeConfig({ mode: canonical }).mode, canonical)
     assert.equal(normalizeConfig({ mode: legacy }).mode, canonical)
     assert.equal(normalizeConfig({ mode: ` ${legacy} ` }).mode, canonical)
   }
-  assert.equal(normalizeConfig({ mode: 'AUDIT' }).mode, 'observe')
-  assert.equal(normalizeConfig({ mode: '__proto__' }).mode, 'observe')
-  assert.equal(normalizeConfig({ mode: 'toString' }).mode, 'observe')
-  assert.equal(normalizeConfig({}).mode, 'observe')
+  assert.equal(normalizeConfig({ mode: 'AUDIT' }).mode, 'report')
+  assert.equal(normalizeConfig({ mode: '__proto__' }).mode, 'report')
+  assert.equal(normalizeConfig({ mode: 'toString' }).mode, 'report')
+  assert.equal(normalizeConfig({}).mode, 'report')
+  assert.equal(normalizeConfig({ mode: 'bogus' }).mode, DEFAULTS.mode)
   assert.deepEqual(auditConfig({ mode: 'enforce' }), [])
   assert.deepEqual(auditConfig({ mode: 'report' }), [])
   assert.match(auditConfig({ mode: 'shadow' })[0], /旧名.*observe/)
   assert.match(auditConfig({ mode: 'active' })[0], /旧名.*enforce/)
-  assert.match(auditConfig({ mode: 'bogus' })[0], /无效.*observe/)
+  assert.match(auditConfig({ mode: 'bogus' })[0], /无效.*report/)
   // 旧 observe：只记录 wouldCheckpoint，不进入检查点，不设置 pendingPause
   const legacyObserve = makeHarness({ mode: 'shadow', firstCheckpointSteps: 2, maxStepsPerTurn: 3 })
   for (let n = 1; n <= 5; n += 1) legacyObserve.runStep(1, n)
@@ -478,4 +480,109 @@ test('delivery：BOM/CRLF/空白归一化、大文件、忽略规则与交付根
     assert.equal(isIgnoredPath(path.join(dir, 'x', '_sandbox', 'y.py'), { cwd: dir, ignoredRoots: [] }), true)
     assert.equal(isIgnoredPath(path.join(dir, 'tsconfig.tsbuildinfo'), { cwd: dir, ignoredRoots: ['*.tsbuildinfo'] }), true)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('evidenceRefExists：cwd 内 .. 前缀文件名、交付根内同名文件与 large 文件均视为存在，越界拒绝', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-evidence-'))
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-outside-'))
+  try {
+    const dotdot = path.join(dir, '..foo.txt')
+    fs.writeFileSync(dotdot, 'hello')
+    const large = path.join(dir, 'large.bin')
+    fs.writeFileSync(large, 'x'.repeat(64))
+    const outside = path.join(outsideDir, 'outside.txt')
+    fs.writeFileSync(outside, 'outside')
+    const base = createInitialState(normalizeConfig({ firstCheckpointSteps: 5 }))
+    const env = { inspectFile: (abs, c) => inspectFileForProgress(abs, c.maxHashFileBytes) }
+    const plain = normalizeConfig({ firstCheckpointSteps: 5, ignoredRoots: [] })
+    // 未配置交付根：cwd 内 .. 前缀文件名是合法文件
+    assert.equal(evidenceRefExists('..foo.txt', base, dir, plain, env), true)
+    assert.equal(evidenceRefExists(dotdot, base, dir, plain, env), true)
+    // 越界路径、'..' 本身与不存在的文件均拒绝
+    assert.equal(evidenceRefExists(path.relative(dir, outside), base, dir, plain, env), false)
+    assert.equal(evidenceRefExists(outside, base, dir, plain, env), false)
+    assert.equal(evidenceRefExists('..', base, dir, plain, env), false)
+    assert.equal(evidenceRefExists('nested/missing.txt', base, dir, plain, env), false)
+    // 配置交付根后，根内 .. 前缀文件也按路径边界判断
+    const rooted = normalizeConfig({ firstCheckpointSteps: 5, deliverableRoots: [dir], ignoredRoots: [] })
+    assert.equal(evidenceRefExists('..foo.txt', base, dir, rooted, env), true)
+    // 超过 maxHashFileBytes 的普通文件返回 large，仍应视为存在
+    const tinyLimit = normalizeConfig({ firstCheckpointSteps: 5, ignoredRoots: [], maxHashFileBytes: 8 })
+    assert.equal(inspectFileForProgress(large, tinyLimit.maxHashFileBytes).kind, 'large')
+    assert.equal(evidenceRefExists('large.bin', base, dir, tinyLimit, env), true)
+    // 本周期已记录的引用直接命中，不依赖文件
+    assert.equal(evidenceRefExists('call-999', { ...base, periodRefs: ['call-999'] }, dir, plain, env), true)
+  } finally {
+    fs.rmSync(outsideDir, { recursive: true, force: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('evidenceRefExists：证据存在性不受 ignoredRoots 与内置排除限制，目录/缺失/越界仍拒绝', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-evidence-ignored-'))
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-evidence-outside-'))
+  try {
+    // 默认 ignoredRoots 含 _sandbox；内置排除含 .loop-escape/.loop_escape 与决策记录文件名。
+    const sandboxFile = path.join(dir, '_sandbox', 'price-sync-report', 'catalogs.json')
+    const stateFile = path.join(dir, '.loop-escape', 'state.json')
+    const decisionFile = path.join(dir, 'decisions.md')
+    const distFile = path.join(dir, 'dist', 'bundle.js')
+    for (const file of [sandboxFile, stateFile, decisionFile, distFile]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, 'x')
+    }
+    const subRoot = path.join(dir, 'pkg')
+    const subRootFile = path.join(subRoot, '_sandbox', 'notes.md')
+    fs.mkdirSync(path.dirname(subRootFile), { recursive: true })
+    fs.writeFileSync(subRootFile, 'x')
+    const emptyDir = path.join(dir, 'empty')
+    fs.mkdirSync(emptyDir)
+    const outside = path.join(outsideDir, 'outside.txt')
+    fs.writeFileSync(outside, 'x')
+    const env = { inspectFile: (abs, c) => inspectFileForProgress(abs, c.maxHashFileBytes) }
+    const base = createInitialState(normalizeConfig({ firstCheckpointSteps: 5 }))
+    const defaults = normalizeConfig({ firstCheckpointSteps: 5 })
+    assert.equal(defaults.ignoredRoots.includes('_sandbox'), true)
+    // 默认配置下 _sandbox 内真实文件、内置排除目录文件与决策记录文件均可作证据引用。
+    assert.equal(evidenceRefExists('_sandbox/price-sync-report/catalogs.json', base, dir, defaults, env), true)
+    assert.equal(evidenceRefExists(sandboxFile, base, dir, defaults, env), true)
+    assert.equal(evidenceRefExists('.loop-escape/state.json', base, dir, defaults, env), true)
+    assert.equal(evidenceRefExists('decisions.md', base, dir, defaults, env), true)
+    // 显式 ignoredRoots 命中的目录内文件同样允许；ignoredRoots 只约束交付结算与 commit_write 目标。
+    const explicit = normalizeConfig({ firstCheckpointSteps: 5, ignoredRoots: ['dist'] })
+    assert.equal(evidenceRefExists('dist/bundle.js', base, dir, explicit, env), true)
+    // 目录、缺失文件、越界路径仍拒绝。
+    assert.equal(evidenceRefExists('empty', base, dir, defaults, env), false)
+    assert.equal(evidenceRefExists('missing.txt', base, dir, defaults, env), false)
+    assert.equal(evidenceRefExists(path.relative(dir, outside), base, dir, defaults, env), false)
+    // 配置交付根后，证据文件必须位于某个交付根内，根内 _sandbox 文件仍允许。
+    const rooted = normalizeConfig({ firstCheckpointSteps: 5, deliverableRoots: [subRoot] })
+    assert.equal(evidenceRefExists('pkg/_sandbox/notes.md', base, dir, rooted, env), true)
+    assert.equal(evidenceRefExists('_sandbox/price-sync-report/catalogs.json', base, dir, rooted, env), false)
+  } finally {
+    fs.rmSync(outsideDir, { recursive: true, force: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('回放 user/message 不继承压缩提醒：各来源均直接返回清除后的状态', () => {
+  const config = cfg({ firstCheckpointSteps: 5 })
+  const stale = { ...createInitialState(config), postCompactionReminder: true }
+  const replayMsg = (data) => reduce(stale, { type: 'user/message', seq: 1, data }, config, { cwd: CWD, replaying: true })
+  assert.equal(replayMsg({ id: 'c1', source: { kind: 'compact-checkpoint' }, surfaceOp: { op: 'replace' }, content: [] }).postCompactionReminder, false)
+  assert.equal(replayMsg({ id: 'l1', source: { kind: 'loop-escape', form: 'notice', summary: COMPACTION_NOTICE_SUMMARY }, content: [] }).postCompactionReminder, false)
+  assert.equal(replayMsg({ id: 'q1', source: { kind: 'user-question-reply', callId: 'ask' }, content: [] }).postCompactionReminder, false)
+  const user = replayMsg({ id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'loop-escape exempt research' }] })
+  assert.equal(user.postCompactionReminder, false)
+  assert.deepEqual(user.exempt, [])
+  assert.equal(replayMsg({ id: 'g1', source: { kind: 'goal', goalId: 'g', revision: 1, round: 1 }, content: [] }).postCompactionReminder, false)
+  // 对照：实时 compact-checkpoint 仍置位提醒
+  const live = reduce(createInitialState(config), { type: 'user/message', seq: 2, data: { id: 'c2', source: { kind: 'compact-checkpoint' }, surfaceOp: { op: 'replace' }, content: [] } }, config, { cwd: CWD, replaying: false })
+  assert.equal(live.postCompactionReminder, true)
+})
+
+test('无消费者的 STATE_VERSION/stateVersion 已移除', () => {
+  assert.equal('STATE_VERSION' in coreModule, false)
+  const state = createInitialState(cfg())
+  assert.equal('stateVersion' in state, false)
 })

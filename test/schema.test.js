@@ -74,7 +74,7 @@ test('根 schema 与 enabled/telemetry 保持普通字段，其余 17 个字段�
   assert.equal(typeof parsed.get, 'undefined')
   assert.equal(typeof parsed.mode.get, 'function')
   assert.equal(WRITE in parsed.mode, true)
-  assert.equal(parsed.mode.get(), 'observe')
+  assert.equal(parsed.mode.get(), 'report')
   assert.deepEqual(parsed.prompt.get(), DEFAULTS.prompt)
   assert.notEqual(parsed.prompt.get(), Config({}).prompt.get())
 })

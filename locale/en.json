@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Loop escape",
-    "description": "Convergence rules and progress checkpoints for implementation tasks. Defaults to observe (tracking only); report injects checkpoints and collects reports without pausing; enforce pauses and hands control back when no delivery or no report is produced.",
+    "description": "Convergence rules and progress checkpoints for implementation tasks. Defaults to report (injects checkpoints and collects reports without pausing); observe is opt-in tracking only; enforce pauses and hands control back when no delivery or no report is produced.",
     "detail": "docs/DETAIL.md"
   }
 }

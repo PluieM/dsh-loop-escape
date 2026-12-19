@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "跳出循环插件",
-    "description": "面向实现类长任务的收敛规则与进展检查点：默认 observe 仅观测；report 注入检查点并收集报告但不暂停；enforce 才在无交付或自检未完成时暂停并交还用户。",
+    "description": "面向实现类长任务的收敛规则与进展检查点：默认 report 注入检查点并收集报告但不暂停；observe 只观测；enforce 才在无交付或自检未完成时暂停并交还用户。",
     "detail": "docs/DETAIL.md"
   }
 }

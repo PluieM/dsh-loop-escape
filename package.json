@@ -1,7 +1,7 @@
 {
   "name": "dsh-loop-escape",
   "version": "0.1.2",
-  "description": "跳出循环：面向实现类长任务的收敛规则与进展检查点 Host 插件（默认仅观测）",
+  "description": "跳出循环：面向实现类长任务的收敛规则与进展检查点 Host 插件（默认 report：注入检查点并收集报告，不暂停）",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

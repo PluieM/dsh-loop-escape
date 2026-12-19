@@ -15,7 +15,7 @@
 
 ## 2. 定位与目标
 
-**定位**：面向 DSH 实现类长任务的通用 Host 插件，只依赖 DSH 公开扩展点，不绑定特定模型、供应商、任务板、UI 插件或本地路径。默认 `observe`（只观测），强制行为由使用者显式开启。
+**定位**：面向 DSH 实现类长任务的通用 Host 插件，只依赖 DSH 公开扩展点，不绑定特定模型、供应商、任务板、UI 插件或本地路径。默认 `report`（注入检查点并收集结构化自检报告，只记录 `wouldPause` 统计，不暂停也不取消当前轮）；强制暂停由使用者显式开启 `enforce`，`observe` 保留为可显式选择的只观测模式。
 
 **总目标**：提示词层降低调查空转的发生概率；运行时层对仍无实质进展的轮次强制自检，并在必要时暂停自动推进、把控制交还用户。
 
@@ -45,7 +45,7 @@
 
 | 注入点 | 内容 | 时机 | 开关 |
 | --- | --- | --- | --- |
-| `ctx.systemPrompt.section()` 常驻段（`loop-escape:rules`） | 收敛规则全文，按 `ui.language` 选择内置中文或英文默认文本 | 每次组装系统提示词时 | `prompt.rules` |
+| `ctx.systemPrompt.section()` 常驻段（`loop-escape:rules`） | 收敛规则全文，按 `ui.language` 选择内置中文或英文默认文本（`auto` 跟随最近真实用户消息是否含中文字符） | 每次组装系统提示词时 | `prompt.rules` |
 | 压缩后提醒 | 一条来源为 `loop-escape` 的 notice 消息：先复用决策记录与已查证事实，只有易漂移状态才刷新，不得把压缩摘要里的“待定”原样带入下一段调查 | 检测到替换型压缩完成后，在下一个 `agent/pre-step` 注入一次 | `prompt.postCompactionReminder` |
 | 检查点消息 | 结构化自检要求与客观统计 | 到达步数阈值的检查点步骤 | 属运行时层，见 §5 |
 
@@ -85,11 +85,11 @@
 
 | 模式 | 检查点注入与报告 | 统计 | 暂停 |
 | --- | --- | --- | --- |
-| `observe`（默认；旧名 `shadow`） | 否：只记录 `wouldCheckpoint` / `wouldPause`；常驻规则段与压缩后提醒按各自开关独立注入 | 只记录步骤计数与 `wouldCheckpoint` / `wouldPause`，不结算报告 | 否 |
-| `report`（旧名 `audit`） | 是：注入检查点并收报告 | 记录合规率与 `wouldPause` | 否，不调用 cancel 或 goals.pause |
+| `observe`（显式可选；旧名 `shadow`） | 否：只记录 `wouldCheckpoint` / `wouldPause`；常驻规则段与压缩后提醒按各自开关独立注入 | 只记录步骤计数与 `wouldCheckpoint` / `wouldPause`，不结算报告 | 否 |
+| `report`（默认；旧名 `audit`） | 是：注入检查点并收报告 | 记录合规率与 `wouldPause` | 否，不调用 cancel 或 goals.pause |
 | `enforce`（旧名 `active`） | 是 | 是 | 是：普通轮 cancel；goal 轮先 pause 再 cancel |
 
-旧模式名在启动时自动映射到新名并输出审计提示；无效值回退 `observe`。`telemetry` 不生效：插件不发起远程请求，也不写额外观察文件，仅在宿主日志记录客观步骤结算。
+旧模式名在启动时自动映射到新名并输出审计提示；无效值回退 `report`。`telemetry` 不生效：插件不发起远程请求，也不写额外观察文件，仅在宿主日志记录客观步骤结算。
 
 ### 5.4 状态语义（每会话）
 
@@ -107,7 +107,7 @@
 | `exempt` | 用户通过真实用户消息指令为本轮设置的豁免类型；模型自报无效 |
 | `postCompactionReminder` | 检测到替换型压缩完成后置位，注入一次提醒后清除 |
 
-状态由纯函数 reducer 从会话事件派生，不写自定义会话事件类型；`stateVersion` 随字段演进递增。
+状态由纯函数 reducer 从会话事件派生，不写自定义会话事件类型；状态结构只在内存中存在，随插件回放从会话日志重建。
 
 ### 5.5 步骤计数与检查点触发
 
@@ -120,9 +120,9 @@
 
 ### 5.6 有效交付写入判定
 
-只抓取 `fs/write-intent`、`fs/edit-intent` 中顶层、本地（`exec.host === undefined`、`exec.parent === undefined`）且工具名为 `write` / `edit` / `apply_patch` 的调用前基线，在 `step/end` 读取最终文件比较。结算需同时满足：
+只抓取 `fs/write-intent`、`fs/edit-intent` 中顶层、本地（`exec.host === undefined`、`exec.parent === undefined`）且工具名为 `write` / `edit` / `apply_patch` 的调用前基线，在 `step/end` 读取最终文件比较。三种模式均采集意图以支持 `observe` 统计；仅对交付根内且未被忽略的路径读取并哈希文件基线，根外/忽略/未配置路径只记录意图（`baseline=null`）；单步最多记录 64 条意图，超出后告警一次。结算需同时满足：
 
-1. 对应 `tool/result` 非错误，路径在 `deliverableRoots` 内且未被 `ignoredRoots`、内置排除目录（`_sandbox`、`.loop-escape` 等）或决策记录文件名规则排除；
+1. 对应 `tool/result` 非错误，路径在 `deliverableRoots` 内且未被 `ignoredRoots`、内置排除目录（`_sandbox`、`.loop-escape`、`.loop_escape`）或决策记录文件名规则排除；
 2. 文本先去 UTF-8 BOM、统一换行、移除全部空白后计算 SHA-256；二进制或非法 UTF-8 按原始字节计算 SHA-256；文件大小不超过 `maxHashFileBytes`；
 3. 哈希与写入前基线不同，且不在该路径本轮已计入的哈希集合（含基线）中，防止 `A→B→A` 回退反复清零。
 
@@ -134,7 +134,7 @@
 
 | 参数 | 要求 |
 | --- | --- |
-| `evidence` | 数组，元素为 `{ ref, claim, changesKnownConclusion }`，三者均为非空字符串；`outcome=new_evidence` 时至少一条，且每条 `ref` 必须命中本周期工具调用 ID、非报告工具结果 ID，或交付根目录内已存在且未被忽略的文件路径 |
+| `evidence` | 数组，元素为 `{ ref, claim, changesKnownConclusion }`，三者均为非空字符串；`outcome=new_evidence` 时至少一条，且每条 `ref` 必须命中本周期工具调用 ID、非报告工具结果 ID，或交付根/`cwd` 内已存在的普通文件路径（含超过 `maxHashFileBytes` 的大文件）；文件存在性不受 `ignoredRoots`、内置排除目录或决策记录文件名限制，这些排除只约束交付进展结算与 `commit_write` 目标 |
 | `decisions` | 数组，元素为 `{ topic, classification, choice?, reason? }`；`classification` 为 `fact_unknown` 或 `design_decision`，后者必须给出非空 `choice` 与 `reason` |
 | `outcome` | `new_evidence`、`commit_write`、`need_user`、`no_progress` 或 `stalled` |
 | `nextAction` | 必有非空 `summary`；按 outcome 另需：`new_evidence` 给 `check`；`commit_write` 给 `targetPath`（须在 `deliverableRoots` 内且未被忽略，不能是决策记录或 `_sandbox`）；`need_user` 给 `question`；`stalled` 给 `blocker`；`no_progress` 不得设置 `targetPath` |
@@ -167,7 +167,7 @@
 - **非发布期执行**：`step/end` 的 `session/event` 回调只折叠状态并置 `pendingPause`，绝不同步调用 `goals.pause` 或 `agent.cancel`（会话存储发布期禁止重入追加，否则异常可能被观察者容错吞掉）；实际动作由 `queueMicrotask` 在发布结束后执行。
 - **普通轮**：`agent.cancel({ kind: 'hook', reason: 'loop-escape-paused: <说明>' }, { keepInbox: true })`；取消后当前轮以 `aborted/hook` 结束，保留 inbox 中用户排队消息。
 - **goal 轮**：`goals` 服务存在且 `pauseGoalRounds=true` 时，先 `goals.get(agent)` 重取最新 `{id, revision}`，仅在 `phase === 'active'` 时调用 `goals.pause(agent, {id, revision})`，确认返回或重读为 `paused`，再调用 cancel（实现不额外校验 revision 是否前进）；遇 `GOAL_STALE_REVISION` 重取并重试一次。失败时记录错误且不宣称已暂停。若 driver 在 paused 时自行取消当前轮，cancel 仍幂等调用。
-- **降级**：缺少 `goals` 服务或 `pauseGoalRounds=false` 时，`enforce` 下的 goal 轮降级为按 `report` 语义记录（`effectiveMode='report'`，设置 wouldPause 但不设置暂停、不 cancel）；`report`/`observe` 保持各自原语义。
+- **降级**：缺少 `goals` 服务或 `pauseGoalRounds=false` 时，`enforce` 下的 goal 轮降级为按 `report` 语义记录（`effectiveMode='report'`，设置 wouldPause 但不设置暂停、不 cancel）；`report`/`observe` 保持各自原语义。检查点消息同样按此降级显示“只提醒不暂停”，不再宣称会暂停 goal。
 - **恢复入口**：新的真实 `user/message`（`source.kind === 'user'`，并按新消息重新解析豁免）；与暂停时 `questionId` 匹配的 `user-question-reply` 答案或同 ID 且非错误的 `tool/result` 工具回复事件；`goal/change` 的 `operation:'resume'` 且 `phase:'active'`。恢复时清零 `paused`、`pendingPause`、`questionId`、`goalPaused`、计数、承诺，迟到或重复事件幂等。
 - **历史回放**：重载或重启回放旧日志时，不继承旧用户指令豁免、旧压缩提醒和旧问答恢复；含 `loop-escape-paused:` hook 原因的 `turn/end` 可重建暂停显示；步骤级写入基线只存在于内存，重启前未结算的当步写入不会补计。
 - **不误伤边界**：持续产生可归属有效交付写入的长重构或测试会不断清零计数；纯调查受 `maxBarrenCheckpoints` 与 `maxStepsPerTurn` 约束，用户可显式豁免或恢复。暂停不丢工作区与报告。
@@ -189,7 +189,7 @@
   name: dsh-loop-escape
   config:
     enabled: true
-    mode: observe                # observe | report | enforce
+    mode: report                 # report（默认） | observe | enforce
     firstCheckpointSteps: 20
     repeatIntervalSteps: 10
     maxStepsPerTurn: 120
@@ -240,14 +240,14 @@ Host 入口在 `default` 对象与命名导出上同时提供 schemastery `Confi
 
 ### 6.3 上线建议（示例路径）
 
-1. 初始保持默认 `mode: observe`；如只需提示词层，可保持 `observe` 并通过 `prompt.rules` / `prompt.postCompactionReminder` 控制两段文本。
-2. 显式配置 `deliverableRoots`，确认交付目录与忽略规则；`observe` 只能校准触发位置与噪声，不能测报告质量或误暂停。
-3. 切换 `report` 观察报告合规率、outcome 分布、空转与承诺兑现率以及 `wouldPause` 统计，再评估阈值。
+1. 默认 `mode: report` 起步即可获得检查点注入与结构化报告收集，并记录 `wouldPause` 统计（不暂停、不取消当前轮）；如只需提示词层，可通过 `prompt.rules` / `prompt.postCompactionReminder` 控制两段文本，或显式设 `observe` 只观测。
+2. 显式配置 `deliverableRoots`，确认交付目录与忽略规则；若先校准触发位置与噪声，可显式设 `observe`（只观测不能测报告质量或误暂停）。
+3. 在 `report` 阶段观察报告合规率、outcome 分布、空转与承诺兑现率以及 `wouldPause` 统计，再评估阈值。
 4. 确认后切换 `enforce`。任一环节可随时通过降低模式或设 `enabled: false` 回退，回退不影响已写入代码与决策记录。
 
 ### 6.4 阈值初值与校准
 
-首次检查点 20 步、复查间隔 10 步、本轮硬上限 120 步、检查点数上限 8、无交付检查点上限 4、连续 `no_progress` 上限 2，均为默认初值而非证据充分性的判断；应在 `report` 阶段对代表性实现任务与合法调研观察后再调整。`observe` 只用于校准触发位置与噪声。
+首次检查点 20 步、复查间隔 10 步、本轮硬上限 120 步、检查点数上限 8、无交付检查点上限 4、连续 `no_progress` 上限 2，均为默认初值而非证据充分性的判断；应在 `report` 阶段对代表性实现任务与合法调研观察后再调整。`observe`（显式选择）只用于校准触发位置与噪声。
 
 ## 7. 风险与边界
 
