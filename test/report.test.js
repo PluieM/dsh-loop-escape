@@ -130,3 +130,29 @@ test('compileIgnoreEntry 对带空白的绝对忽略目录按绝对路径规则�
     assert.equal(isIgnoredPath(file, { cwd: dir, ignoredRoots: [`  ${secret}  `] }), true)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('validateReport 把 evidenceRefCheck 的失败原因映射为可操作的违规提示', () => {
+  const reportOf = ref => ({ evidence: [{ ref, claim: '结论', changesKnownConclusion: '更新' }], decisions: [], outcome: 'new_evidence', nextAction: { summary: '继续', check: '下一步' } })
+  const cases = [
+    ['outside-workspace', /path is outside the session cwd/],
+    ['outside-deliverable-root', /path is outside the configured deliverableRoots/],
+    ['not-a-file', /not a regular file/],
+    ['missing', /file does not exist/],
+    ['tilde', /'~' is not expanded/],
+    ['inspect-error', /cannot inspect file/],
+    ['not-found', /reference not found in current period/],
+  ]
+  for (const [reason, pattern] of cases) {
+    const ctx = { cwd: '/w', deliverableRoots: [], ignoredRoots: [], evidenceRefCheck: () => ({ ok: false, reason, message: reason === 'inspect-error' ? 'EACCES: denied' : undefined }) }
+    const out = validateReport(reportOf('some-ref'), ctx)
+    assert.equal(out.ok, false, reason)
+    assert.equal(out.violations.length, 1, reason)
+    assert.match(out.violations[0], pattern, reason)
+  }
+  const ctx = (extra) => ({ cwd: '/w', deliverableRoots: [], ignoredRoots: [], ...extra })
+  const legacy = validateReport(reportOf('call-x'), ctx({ evidenceRefExists: () => false }))
+  assert.equal(legacy.ok, false)
+  assert.match(legacy.violations[0], /reference not found in current period: call-x/)
+  assert.equal(validateReport(reportOf('call-x'), ctx({ evidenceRefExists: ref => ref === 'call-x' })).ok, true)
+  assert.equal(validateReport(reportOf('call-x'), ctx({ evidenceRefCheck: () => ({ ok: true }) })).ok, true)
+})

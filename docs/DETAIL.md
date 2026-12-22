@@ -61,6 +61,10 @@ dsh-loop-escape 是面向实现类长任务的 DSH Host 插件。它做两件事
 - **`telemetry` 不在表单中**：该字段恒不生效，界面不提供开关。
 - **手写配置兼容**：schema 字段采用宽松类型（顶层字段 `Schema.any()`，`prompt`、`ui` 子对象声明 `.loose()`），仅声明默认值与 volatile 标记；旧模式名 `shadow`/`audit`/`active` 与类型不合法的值（包括 `prompt`/`ui` 容器本身）由 `normalizeConfig` 映射或回退默认值，并由 `auditConfig` 在启动及 `loader/volatile-update` 后记录告警。
 
+## dsh-ops 适配
+
+安装 dsh-ops 时，其 `ops-ptc` 预设的 surface lock（`lib/ptc/surface-lock.js`）在启用 `toolIndexFile` 后调用 `tools.restrict({ deny })` 隐藏所有不在 keep 列表中的非 `ops_` 前缀继承工具，全局注册的 `loop_escape_report` 因此不可见。DSH 的 restriction 只作用于 inherited 工具（`ToolsService.visible()` 中 own layer 候选不受 restriction 约束），本插件在每次 `agent/created` 时经 `agent.ctx` 的 `tools` 服务为该 agent 注册一份 `loop_escape_report`，随 `agent/disposed` 释放，并在 `apply` 时补注册 `agents.list()` 中已存在的活跃 agent。全局注册保留，未安装 dsh-ops 的宿主行为不变；`npm test` 中 `test/agent-scope.test.js` 以模拟 inherited restrict 覆盖该回归。
+
 ## 步骤与检查点语义
 
 - 只有真实 `session/event` 的 `step/start` 计 1 步；同一步内重试不新增 `step/start`，不重计；`run_code` 内嵌套工具仍只占模型一步。子代理会话（`header.origin === 'subagent'`）完全忽略。
@@ -74,13 +78,13 @@ dsh-loop-escape 是面向实现类长任务的 DSH Host 插件。它做两件事
 
 参数形态：
 
-- `evidence`: 数组，元素 `{ ref, claim, changesKnownConclusion }`，三者均须非空字符串。`outcome=new_evidence` 时至少一条；`ref` 必须命中本周期工具调用 ID、非报告工具结果 ID、或交付根/cwd 内已存在的普通文件（超过 `maxHashFileBytes` 的大文件同样按存在处理）；文件存在性不受 `ignoredRoots`、内置排除目录或决策记录文件名限制，这些排除只约束交付进展结算与 `commit_write` 目标。
+- `evidence`: 数组，元素 `{ ref, claim, changesKnownConclusion }`，三者均须非空字符串。`outcome=new_evidence` 时至少一条；`ref` 必须命中本周期工具调用 ID、非报告工具结果 ID、或会话 cwd 内已存在的普通文件（配置了 `deliverableRoots` 时还须位于某个交付根内；相对路径优先，超过 `maxHashFileBytes` 的大文件同样按存在处理）。目录、cwd 外绝对路径、`~` 家目录写法以及工具名/方法名（如 `cua_run_code`）都不是有效引用；文件存在性不受 `ignoredRoots`、内置排除目录或决策记录文件名限制，这些排除只约束交付进展结算与 `commit_write` 目标。校验失败时按原因给出提示：`outside-workspace`（cwd 外）、`outside-deliverable-root`（交付根外）、`not-a-file`（目录或非普通文件）、`missing`（文件不存在）、`tilde`（`~` 不展开）、`inspect-error`（读取失败，附错误信息）、`empty`，其余回退为 `reference not found in current period`。
 - `decisions`: 数组，元素 `{ topic, classification, choice?, reason? }`；`classification` 为 `fact_unknown` 或 `design_decision`；设计决策须同时给出非空 `choice` 与 `reason`。
 - `outcome`: `new_evidence | commit_write | need_user | no_progress | stalled`。
 - `nextAction`: 对象，`summary` 须非空；`new_evidence` 须 `check` 非空；`commit_write` 须 `targetPath` 指向 `deliverableRoots` 内、且不在 `ignoredRoots`/`_sandbox`/决策记录中的文件；`need_user` 须 `question` 非空；`stalled` 须 `blocker` 非空；`no_progress` 不得给 `targetPath`。
 - 未知顶层/嵌套字段一律拒绝；v1 不包含也不接受 `delegation`。
 
-校验在 `execute` 中手写实现并抛出宿主 `ToolArgsError`；结构校验只证明字段与引用存在，不能证明语义真实，也不评估实现正确性。
+校验在 `execute` 中手写实现并抛出宿主 `ToolArgsError`；判定由 `lib/core.js` 的 `evidenceRefCheck`（布尔封装 `evidenceRefExists` 保留兼容）完成，`validateReport` 将其失败原因映射为上述可操作提示。结构校验只证明字段与引用存在，不能证明语义真实，也不评估实现正确性。
 
 ## outcome 结算表（enforce 模式）
 

@@ -33,14 +33,37 @@
 - `telemetry` 恒不生效，不在表单中提供开关。
 - 表单走 DSH 自带配置表单通道（`configForms`），需要 DSH 0.3.0-rc.4+；旧版本宿主只会运行 Host 侧功能，不显示配置界面。
 
-## 安装与配置
+## 安装
 
-- 宿主兼容范围：`engines.dsh: ">=0.3.0-rc.4 <0.4.0"`。已在 DSH 0.3.0-rc.4 上通过 tarball 安装验证：常驻规则段进入系统提示，`loop_escape_report` 可在真实会话中调用（含 `run_code` PTC 嵌套调用），无效报告返回结构化错误；其余运行时分支见下文“测试状态”。
-- 打包：在仓库根目录执行 `npm pack --dry-run` 检查发布文件。
-- 安装：在 DSH 插件管理器中对本包执行 `install_bundle`（需要审批），或在 profile 的 `cordis.patch.yml` 中按 `cordis.patch.yml` 示例增加 `loop-escape` 行。插件详情页由 `locale/*.json` 的 `meta.detail` 指向 `docs/DETAIL.md`（两份文档均已纳入版本控制与 npm 包）。
+**环境要求**：Node.js `>=22.19.0`，DSH `>=0.3.0-rc.4 <0.4.0`（`engines.dsh`），并已安装宿主提供的 `@deepseek-ai/schemastery`（peer 依赖）。
+
+**方式一：插件管理器（推荐）**
+
+- 在 DSH Web 左侧打开 **Plugins（插件）** 页面，点击 **Add plugin**，在包名栏输入 `dsh-loop-escape`（可带版本，如 `dsh-loop-escape@0.1.2`）后按向导安装；或
+- 在 Agent 会话中调用 `plugin_manager`：`install_bundle`，`target` 填安装 spec（如 `dsh-loop-escape`，或本地 tarball 绝对路径）。安装后默认启用；开启 HMR 时立即生效，否则下次重启/重载生效。
+
+插件详情页读取 `locale/*.json` 中 `meta.detail` 指向的 `docs/DETAIL.md`；标题、描述、图标均随 npm 包分发。
+
+**方式二：DSH CLI**
+
+```bash
+dsh plugin --profile web add dsh-loop-escape
+```
+
+（`web` 换成你的 profile 名。该命令把参数转发给该 profile 目录下的 pnpm；`dsh plugin --help` 可查看用法。）
+
+**方式三：手动配置**
+
+若插件管理器不可用，可在 profile 的 `cordis.patch.yml` 中按仓库根目录 `cordis.patch.yml` 示例新增 `loop-escape` 行，并在 profile 的 `package.json` 依赖中安装本包。
+
+## 使用与配置
+
+- 适配范围：`engines.dsh: ">=0.3.0-rc.4 <0.4.0"`。已在 DSH 0.3.0-rc.4 上通过 tarball 安装验证：常驻规则段进入系统提示，`loop_escape_report` 可在真实会话中调用（含 `run_code` PTC 嵌套调用），无效报告返回结构化错误；其余运行时分支见下文“测试状态”。
 - 默认 `mode: report` 即注入检查点并收集结构化报告、记录 `wouldPause` 统计，但不暂停；确认报告合规率与 `wouldPause` 统计后再切 `enforce`。若只需校准触发位置与噪声或只使用提示词层，可显式设 `mode: observe` 只观测。旧名 `shadow`/`audit`/`active` 仍兼容（自动映射并告警），建议改用新名。通过插件管理器安装后，可在插件管理器中停用或卸载。
+- 安装后打开 **设置 → 跳出循环**，或 **插件管理器 → 跳出循环 → 配置**，可按「运行模式、检查点与步数阈值、暂停条件、豁免与交付/忽略路径、提示词与语言」五组调整并即时保存（DSH 0.3.0-rc.4+）。`deliverableRoots` 留空表示不结算交付进展，`commit_write` 也不可用；建议显式列出实际交付目录。
 - 未安装界面或偏好手写配置时，可直接编辑 `cordis.patch.yml` 或 profile 的 `cordis.patch.yml` 覆盖项；旧配置中不合法的字段会由 `normalizeConfig` 容错回退默认值并在日志告警，不会被 schema 拒绝导致插件无法激活。
 - 全部配置键与默认值见 [配置说明](docs/DETAIL.md#配置说明)；常用：`deliverableRoots`（建议显式列出实际交付目录）、`ignoredRoots`、`firstCheckpointSteps`、`repeatIntervalSteps`、`maxStepsPerTurn`、`maxCheckpointsPerTurn`、`maxBarrenCheckpoints`、`noProgressPauseAfter`、`prompt.rules`、`prompt.rulesText`、`prompt.postCompactionReminder`、`ui.language`。
+- 源码开发：在仓库根目录 `npm pack --dry-run` 检查发布文件，`npm pack` 生成 tarball；把 tarball 绝对路径传给插件管理器的 `install_bundle` 即可本地安装。
 
 ## 用户指令
 
@@ -53,7 +76,7 @@
 
 ## 测试状态
 
-- 自动化测试：`npm test` 共 130 项通过（核心状态机与交付/配置 28 项、宿主胶水 23 项、i18n 文案与语言选择 7 项、报告校验与交付/配置边界 9 项、配置 schema 与 volatile 热更新 11 项、客户端配置界面 52 项；含旧模式名兼容映射、非法容器类型容错、冷启动依赖注入注册回归、PTC 报告回归、交付哈希/回滚、goal 暂停时序、pre-step 预清与 pendingPause 清理、observe 交付采集、write intent 预过滤与封顶、配置审计补全、压缩提醒、配置草稿校验/保存竞态防护、RuleFormSection Hook 顺序与 installStyles 引用计数等）；`npm run check` 全模块 `node --check` 通过。
+- 自动化测试：`npm test` 共 138 项通过（核心状态机与交付/配置 29 项、宿主胶水 23 项、dsh-ops per-agent scope 适配 6 项、i18n 文案与语言选择 7 项、报告校验与交付/配置边界 10 项、配置 schema 与 volatile 热更新 11 项、客户端配置界面 52 项；含证据引用 `evidenceRefCheck` 具体失败原因与提示映射回归；含旧模式名兼容映射、非法容器类型容错、冷启动依赖注入注册回归、PTC 报告回归、交付哈希/回滚、goal 暂停时序、pre-step 预清与 pendingPause 清理、observe 交付采集、write intent 预过滤与封顶、配置审计补全、压缩提醒、配置草稿校验/保存竞态防护、RuleFormSection Hook 顺序与 installStyles 引用计数等）；`npm run check` 全模块 `node --check` 通过。
 - 已在 DSH 0.3.0-rc.4 上验证：tarball 安装（`install_bundle`）成功且插件 `fiberPhase='active'`；`loop_escape_report` 的正常/非法参数行为与常驻规则段注入已确认。
 - 已在 DSH 0.3.0-rc.4 上验证 `report` 与 `enforce`：`report` 在真实会话的检查点步骤注入来源为 `loop-escape` 的规则消息，提交报告后只记录不暂停；`enforce` 在缺报检查点中止当前轮（`turn/end` 为 `aborted/hook: loop-escape-paused: ...`）。
 - 仍未端到端验证：goal 自动轮的 `goals.pause` 交互、上下文压缩后的提醒、用户问答恢复事件、重启后的日志重建与写入归属；这些分支由单元测试或静态代码覆盖。配置界面目前仅完成源码静态核对、模块语法检查、纯逻辑单测与最小 React hooks 渲染冒烟，尚未在实际 DSH Web 页面中目视验证加载、双主题样式与真实写盘/冲突提示。
@@ -63,6 +86,7 @@
 
 - 已按 DSH 0.3.0-rc.4 核对 `agent/pre-step`、`step/start`/`step/end`、`session/event`、`tool/call`/`tool/result`、`tools.register`、`goal/change` 等扩展点；真实会话已确认检查点注入与缺报暂停。goal 暂停时序、压缩路径的真实事件顺序、重启后恢复、步骤级写入归属仍需在目标版本上实测。
 - 只结算可直接归属到本会话顶层文件工具的写入；`run_code`/脚本/后台/子代理/外部并发写入仅展示为无归属变化，不清零计数。
+- dsh-ops 适配：安装 dsh-ops 时，`ops-ptc` 预设的 surface lock 会隐藏非 `ops_` 前缀的继承宿主工具（含全局注册的 `loop_escape_report`）。本插件在每个 agent 创建时通过其 `agent.ctx` 的 tools 服务再注册一份报告工具（restriction 只约束 inherited 工具，agent 自身 scope 注册不受影响），并随 agent 销毁释放；同时保留全局注册，非 dsh-ops 宿主行为不变。旧版 dsh-ops 若不支持 per-agent scope 注册，仍可在 profile 的 `dsh-ops.ops-ptc` 配置里加 `pinnedHostTools: [loop_escape_report]` 兜底。
 - 结构校验无法判断报告语义真假，也不评估实现正确性；`delegation` 字段在 v1 不接受。
 - `need_user` 暂停时不要在同步调用阻塞式 `ask_user_question`，问题写在 `nextAction.question`；恢复入口为新的真实用户消息、与 `questionId` 关联的问答答案/工具回复，或 `goal/change` 的 resume。
 

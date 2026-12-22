@@ -58,12 +58,13 @@ test('checkpointText 中英文明确列出报告必填字段、非空字符串�
   assert.match(zh, /design_decision.*choice.*reason/)
   assert.match(zh, /nextAction.*summary.*必填/)
   assert.match(zh, /new_evidence.*nextAction\.check/)
+  assert.match(zh, /会话 cwd 内.*deliverableRoots.*普通文件相对路径.*目录、边界外路径与 ~ 写法会被拒绝/)
   assert.match(en, /evidence is an array.*ref, claim and changesKnownConclusion.*non-empty string/)
   assert.match(en, /only ref fails with invalid arguments/)
   assert.match(en, /decisions is an array.*topic and classification.*fact_unknown or design_decision/)
   assert.match(en, /design_decision also requires non-empty choice and reason/)
   assert.match(en, /nextAction is an object whose summary is required/)
-  assert.match(en, /For new_evidence.*nextAction\.check/)
+  assert.match(en, /For new_evidence.*regular file inside cwd.*deliverableRoots.*directories.*~ are rejected.*nextAction\.check/)
 })
 
 test('checkpointText deliveryConfigured=false：两种语言均说明进展统计未启用', () => {

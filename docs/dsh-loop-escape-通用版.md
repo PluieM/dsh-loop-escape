@@ -134,7 +134,7 @@
 
 | 参数 | 要求 |
 | --- | --- |
-| `evidence` | 数组，元素为 `{ ref, claim, changesKnownConclusion }`，三者均为非空字符串；`outcome=new_evidence` 时至少一条，且每条 `ref` 必须命中本周期工具调用 ID、非报告工具结果 ID，或交付根/`cwd` 内已存在的普通文件路径（含超过 `maxHashFileBytes` 的大文件）；文件存在性不受 `ignoredRoots`、内置排除目录或决策记录文件名限制，这些排除只约束交付进展结算与 `commit_write` 目标 |
+| `evidence` | 数组，元素为 `{ ref, claim, changesKnownConclusion }`，三者均为非空字符串；`outcome=new_evidence` 时至少一条，且每条 `ref` 必须命中本周期工具调用 ID、非报告工具结果 ID，或会话 cwd 内已存在的普通文件相对路径（配置了 `deliverableRoots` 时还须位于某个交付根内；含超过 `maxHashFileBytes` 的大文件）。目录、cwd 外绝对路径、`~` 家目录写法与工具名/方法名均无效；文件存在性不受 `ignoredRoots`、内置排除目录或决策记录文件名限制，这些排除只约束交付进展结算与 `commit_write` 目标。`evidenceRefCheck` 按 `outside-workspace` / `outside-deliverable-root` / `not-a-file` / `missing` / `tilde` / `inspect-error` / `empty` 细分提示，未知原因回退为 `reference not found in current period` |
 | `decisions` | 数组，元素为 `{ topic, classification, choice?, reason? }`；`classification` 为 `fact_unknown` 或 `design_decision`，后者必须给出非空 `choice` 与 `reason` |
 | `outcome` | `new_evidence`、`commit_write`、`need_user`、`no_progress` 或 `stalled` |
 | `nextAction` | 必有非空 `summary`；按 outcome 另需：`new_evidence` 给 `check`；`commit_write` 给 `targetPath`（须在 `deliverableRoots` 内且未被忽略，不能是决策记录或 `_sandbox`）；`need_user` 给 `question`；`stalled` 给 `blocker`；`no_progress` 不得设置 `targetPath` |

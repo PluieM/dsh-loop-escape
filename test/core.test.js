@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import { normalizeConfig, auditConfig, DEFAULTS, MODES } from '../lib/config.js'
 import {
   createInitialState, reduce, isExempt, parseExemptKinds, INTERNAL, COMPACTION_NOTICE_SUMMARY,
-  PAUSE_HOOK_PREFIX, replay, evidenceRefExists,
+  PAUSE_HOOK_PREFIX, replay, evidenceRefExists, evidenceRefCheck,
 } from '../lib/core.js'
 import * as coreModule from '../lib/core.js'
 import { inspectFileForProgress, EMPTY_HASH, isIgnoredPath, resolveDeliverableTarget } from '../lib/delivery.js'
@@ -579,6 +579,37 @@ test('回放 user/message 不继承压缩提醒：各来源均直接返回清除
   // 对照：实时 compact-checkpoint 仍置位提醒
   const live = reduce(createInitialState(config), { type: 'user/message', seq: 2, data: { id: 'c2', source: { kind: 'compact-checkpoint' }, surfaceOp: { op: 'replace' }, content: [] } }, config, { cwd: CWD, replaying: false })
   assert.equal(live.postCompactionReminder, true)
+})
+
+test('evidenceRefCheck：区分目录、cwd 外路径、缺失、~ 前缀与交付根外原因', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-evidence-check-'))
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-evidence-check-out-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'ok.txt'), 'x')
+    fs.mkdirSync(path.join(dir, 'folder'))
+    const outside = path.join(outsideDir, 'outside.txt')
+    fs.writeFileSync(outside, 'x')
+    const env = { inspectFile: (abs, c) => inspectFileForProgress(abs, c.maxHashFileBytes) }
+    const base = createInitialState(normalizeConfig({ firstCheckpointSteps: 5 }))
+    const plain = normalizeConfig({ firstCheckpointSteps: 5, ignoredRoots: [] })
+    assert.deepEqual(evidenceRefCheck('ok.txt', base, dir, plain, env), { ok: true })
+    assert.deepEqual(evidenceRefCheck('folder', base, dir, plain, env), { ok: false, reason: 'not-a-file' })
+    assert.deepEqual(evidenceRefCheck(outside, base, dir, plain, env), { ok: false, reason: 'outside-workspace' })
+    assert.deepEqual(evidenceRefCheck('missing.txt', base, dir, plain, env), { ok: false, reason: 'missing' })
+    assert.deepEqual(evidenceRefCheck('~/.dsh/glue.js', base, dir, plain, env), { ok: false, reason: 'tilde' })
+    assert.deepEqual(evidenceRefCheck('', base, dir, plain, env), { ok: false, reason: 'empty' })
+    // 已记录的调用 ID/结果 ID 直接命中，不进行文件路径检查。
+    assert.deepEqual(evidenceRefCheck('call-1', { ...base, periodRefs: ['call-1'] }, dir, plain, env), { ok: true })
+    const rooted = normalizeConfig({ firstCheckpointSteps: 5, deliverableRoots: [path.join(dir, 'sub')] })
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'sub', 'in.txt'), 'x')
+    assert.deepEqual(evidenceRefCheck('sub/in.txt', base, dir, rooted, env), { ok: true })
+    assert.deepEqual(evidenceRefCheck('ok.txt', base, dir, rooted, env), { ok: false, reason: 'outside-deliverable-root' })
+    assert.deepEqual(evidenceRefCheck('sub', base, dir, rooted, env), { ok: false, reason: 'not-a-file' })
+  } finally {
+    fs.rmSync(outsideDir, { recursive: true, force: true })
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('无消费者的 STATE_VERSION/stateVersion 已移除', () => {

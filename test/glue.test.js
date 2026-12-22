@@ -177,6 +177,8 @@ test('报告工具 description 明确列出 evidence/decisions/nextAction 必填
   assert.match(desc, /commit_write.*targetPath/)
   assert.match(desc, /need_user.*question/)
   assert.match(desc, /stalled.*blocker/)
+  assert.match(desc, /cwd 内.*普通文件相对路径/)
+  assert.match(desc, /目录、cwd 外绝对路径、~ 家目录写法与工具名\/方法名都不算有效引用/)
 })
 
 test('报告 execute 校验通过时返回 accepted 结果，失败时抛带 violations 的 ToolArgsError', async () => {
@@ -192,6 +194,14 @@ test('报告 execute 校验通过时返回 accepted 结果，失败时抛带 vio
     await assert.rejects(() => tool.execute({ evidence: [], decisions: [], outcome: 'commit_write', nextAction: { summary: 'x' } }, { agent: h.agent, callId: 'c2' }), err => err.name === 'ToolArgsError' && err.violations.length > 0)
     await assert.rejects(() => tool.execute({ ...good, delegation: {} }, { agent: h.agent, callId: 'c3' }), /delegation/)
     await assert.rejects(() => tool.execute({ ...good, outcome: 'new_evidence', nextAction: { summary: 'x', check: 'y' } }, { agent: h.agent, callId: 'c4' }), /evidence/)
+    fs.mkdirSync(path.join(h.dir, 'folder'))
+    fs.writeFileSync(path.join(h.dir, 'ok.txt'), 'x')
+    const refReport = ref => ({ evidence: [{ ref, claim: '结论', changesKnownConclusion: '更新' }], decisions: [], outcome: 'new_evidence', nextAction: { summary: '继续', check: '检查' } })
+    const okOut = await tool.execute(refReport('ok.txt'), { agent: h.agent, callId: 'c5' })
+    assert.equal(okOut.accepted, true)
+    await assert.rejects(() => tool.execute(refReport('folder'), { agent: h.agent, callId: 'c6' }), /path is not a regular file/)
+    await assert.rejects(() => tool.execute(refReport('missing.txt'), { agent: h.agent, callId: 'c7' }), /file does not exist/)
+    await assert.rejects(() => tool.execute(refReport('~/.dsh/glue.js'), { agent: h.agent, callId: 'c8' }), /'~' is not expanded/)
   } finally { h.cleanup() }
 })
 
