@@ -91,3 +91,7 @@ dsh plugin --profile web add dsh-loop-escape
 - `need_user` 暂停时不要在同步调用阻塞式 `ask_user_question`，问题写在 `nextAction.question`；恢复入口为新的真实用户消息、与 `questionId` 关联的问答答案/工具回复，或 `goal/change` 的 resume。
 
 更多行为与配置说明见 [详细文档](docs/DETAIL.md)，设计说明见 [设计文档](docs/dsh-loop-escape-通用版.md)。
+
+## 发布（Gitea Actions）
+
+仓库内置 `.gitea/workflows/publish.yml`：推送 `v*` 版本标签（或手动触发 `workflow_dispatch`）时自动执行语法检查、测试、`npm pack`、发布到 npm registry，并在 Gitea 创建同名 Release 与上传 tarball。预发布版本使用 npm `next` 标签。启用前提、所需 `NPM_TOKEN`/`GITEA_TOKEN` 密钥与发布步骤见 `.gitea/workflows/README.md`。
