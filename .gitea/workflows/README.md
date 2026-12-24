@@ -24,8 +24,8 @@
 2. 安装 Node.js。
 3. 安装依赖：`npm install --no-audit --no-fund --no-package-lock`。
 4. `npm run check`：用 `node --check` 逐个检查 `lib/` 下 10 个模块的语法。
-5. `npm test`：执行 `node --test --experimental-test-isolation=none test/`，使用 Node 内置测试运行器。
-6. 标签与 `package.json` 版本一致校验（仅标签触发执行）：标签名必须严格为 `v` 加版本号，例如 `v0.1.2`；不一致时校验失败并拒绝发布。
+5. `npm test`：执行 `node --test --experimental-test-isolation=none "test/*.test.js"`，使用 Node 内置测试运行器。
+6. 标签与 `package.json` 版本一致校验（仅标签触发执行）：标签名必须严格为 `v` 加版本号，例如 `v0.1.3`；不一致时校验失败并拒绝发布。
 7. 打包：`rm -rf dist && mkdir -p dist && npm pack --pack-destination dist`，生成 `dist/dsh-loop-escape-<version>.tgz`。
 8. `npm publish --access public --tag <latest|next>`（仅标签触发执行）：版本号含 `-` 的预发布版本使用 `next` 标签，否则使用 `latest` 标签。
 9. 创建 Gitea Release 并上传 tarball（仅标签触发执行）：预发布版本将 Release 标记为 `prerelease`。

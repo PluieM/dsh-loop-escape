@@ -1,2 +1,4 @@
 _sandbox
 node_modules
+.codegraph
+docs

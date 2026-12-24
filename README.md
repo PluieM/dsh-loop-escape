@@ -39,7 +39,7 @@
 
 **方式一：插件管理器（推荐）**
 
-- 在 DSH Web 左侧打开 **Plugins（插件）** 页面，点击 **Add plugin**，在包名栏输入 `dsh-loop-escape`（可带版本，如 `dsh-loop-escape@0.1.2`）后按向导安装；或
+- 在 DSH Web 左侧打开 **Plugins（插件）** 页面，点击 **Add plugin**，在包名栏输入 `dsh-loop-escape`（可带版本，如 `dsh-loop-escape@0.1.3`）后按向导安装；或
 - 在 Agent 会话中调用 `plugin_manager`：`install_bundle`，`target` 填安装 spec（如 `dsh-loop-escape`，或本地 tarball 绝对路径）。安装后默认启用；开启 HMR 时立即生效，否则下次重启/重载生效。
 
 插件详情页读取 `locale/*.json` 中 `meta.detail` 指向的 `docs/DETAIL.md`；标题、描述、图标均随 npm 包分发。
@@ -91,7 +91,3 @@ dsh plugin --profile web add dsh-loop-escape
 - `need_user` 暂停时不要在同步调用阻塞式 `ask_user_question`，问题写在 `nextAction.question`；恢复入口为新的真实用户消息、与 `questionId` 关联的问答答案/工具回复，或 `goal/change` 的 resume。
 
 更多行为与配置说明见 [详细文档](docs/DETAIL.md)，设计说明见 [设计文档](docs/dsh-loop-escape-通用版.md)。
-
-## 发布（Gitea Actions）
-
-仓库内置 `.gitea/workflows/publish.yml`：推送 `v*` 版本标签（或手动触发 `workflow_dispatch`）时自动执行语法检查、测试、`npm pack`、发布到 npm registry，并在 Gitea 创建同名 Release 与上传 tarball。预发布版本使用 npm `next` 标签。启用前提、所需 `NPM_TOKEN`/`GITEA_TOKEN` 密钥与发布步骤见 `.gitea/workflows/README.md`。
