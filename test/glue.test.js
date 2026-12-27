@@ -10,7 +10,8 @@ import fs from 'node:fs'
 import { createPlugin } from '../lib/glue.js'
 import { normalizeConfig } from '../lib/config.js'
 import { INTERNAL, PAUSE_HOOK_PREFIX, COMPACTION_NOTICE_SUMMARY } from '../lib/core.js'
-import { inspectFileForProgress } from '../lib/delivery.js'
+import { inspectFileForProgress, pathKey } from '../lib/delivery.js'
+import { validateReport } from '../lib/report.js'
 
 function makeFakeCtx() {
   const listeners = new Map()
@@ -687,5 +688,419 @@ test('fs/edit-intent 与 fs/write-intent 同样抓基线；fs/delete-intent 跳�
     await assert.rejects(() => editHook({ abs: file }, { ...actor, callId: 'e2' }, async () => { throw boom }), err => err === boom)
     assert.equal(calls.includes(file), true)
     assert.equal(calls.length, 1, 'next() 抛错时不抓基线')
+  } finally { h.cleanup() }
+})
+
+// ---------------------------------------------------------------- 交付物看板（timeline 模式）
+function timelineTreeData(tasks, receipt) {
+  const data = { version: 1, sessionId: 's1', callId: 'call-x', tree: { id: 'board-1', title: '看板', tasks } }
+  if (receipt !== undefined) data.receipt = receipt
+  return data
+}
+function timelineTask(id, over = {}) {
+  return { id, parent: null, title: id, status: 'active', done: [0, 1], note: '', details: '', ...over }
+}
+
+test('glue timeline：pre-step 注入 boardCheckpointText 文案；enforce 下有实质更新且无未兑现不 cancel；report 只记日志', async () => {
+  for (const mode of ['enforce', 'report']) {
+    const h = await setup({ config: { mode, checkpointSource: 'timeline', deliverableRoots: [] } })
+    try {
+      for (let n = 1; n <= 2; n += 1) { h.deliver('step/start', { turn: 1, step: n }); h.deliver('step/end', { turn: 1, step: n }) }
+      const d = await h.fake.listeners.get('agent/pre-step')[0]({ agent: h.agent, messages: [], turn: 1, step: 3, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      assert.equal(d.messages.length, 1)
+      assert.equal(d.messages[0].source.kind, 'loop-escape')
+      assert.match(d.messages[0].source.summary, /board checkpoint/)
+      assert.match(d.messages[0].content[0].text, /【loop-escape 看板检查点】/)
+      assert.match(d.messages[0].content[0].text, /timeline_tasks/)
+      assert.match(d.messages[0].content[0].text, /进展核验未启用/)
+      h.deliver('step/start', { turn: 1, step: 3 })
+      h.deliver('plugin:timeline/tree', timelineTreeData([timelineTask('a', { status: 'done', done: [1, 1], note: '完成' })], { tasks: ['a'] }))
+      h.deliver('step/end', { turn: 1, step: 3 })
+      await Promise.resolve()
+      const settled = h.fake.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+      assert.equal(settled.length, 1, '应恰好结算一个检查点步')
+      assert.match(settled[0], /"board":\{"updated":true,"enabled":false/)
+      assert.equal(h.agent.calls.cancel.length, 0, mode + ' 不应暂停')
+      if (mode === 'report') assert.match(settled[0], /"wouldPause":false/)
+    } finally { h.cleanup() }
+  }
+})
+
+test('glue timeline：无更新或仅 receipt:null → missing-board-update 暂停；仅建树（无 receipt）也不算更新', async () => {
+  for (const variant of ['none', 'receipt-null', 'build-only']) {
+    const h = await setup({ config: { mode: 'enforce', checkpointSource: 'timeline', deliverableRoots: [] } })
+    try {
+      for (let n = 1; n <= 2; n += 1) { h.deliver('step/start', { turn: 1, step: n }); h.deliver('step/end', { turn: 1, step: n }) }
+      h.deliver('step/start', { turn: 1, step: 3 })
+      if (variant === 'receipt-null') h.deliver('plugin:timeline/tree', timelineTreeData([timelineTask('a')], null))
+      if (variant === 'build-only') h.deliver('plugin:timeline/tree', timelineTreeData([timelineTask('a')], undefined))
+      h.deliver('step/end', { turn: 1, step: 3 })
+      await Promise.resolve()
+      assert.equal(h.agent.calls.cancel.length, 1, variant + ' 应暂停')
+      assert.match(h.agent.calls.cancel[0].cause.reason, /检查点周期内未更新交付物看板/)
+      const settled = h.fake.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+      assert.match(settled[0], /"pauseReason":"missing-board-update"/)
+    } finally { h.cleanup() }
+  }
+})
+
+test('glue timeline：缺失/未归属的 done 卡在 enforce 下按 missed-commitment 暂停并带卡片详情', async () => {
+  const h = await setup({ config: { mode: 'enforce', checkpointSource: 'timeline', deliverableRoots: ['.'], ignoredRoots: [] } })
+  try {
+    for (let n = 1; n <= 2; n += 1) { h.deliver('step/start', { turn: 1, step: n }); h.deliver('step/end', { turn: 1, step: n }) }
+    h.deliver('step/start', { turn: 1, step: 3 })
+    h.deliver('plugin:timeline/tree', timelineTreeData([timelineTask('k', { status: 'done', done: [1, 1], note: '完成', details: 'target: ghost.txt' })], { tasks: ['k'] }))
+    h.deliver('step/end', { turn: 1, step: 3 })
+    await Promise.resolve()
+    assert.equal(h.agent.calls.cancel.length, 1)
+    // cancel 原因沿用 REASON_TEXT 的 missed-commitment 文案（与 report 模式一致）；具体卡片与原因码在结算日志与 lastPauseDecision.detail
+    assert.match(h.agent.calls.cancel[0].cause.reason, /^loop-escape-paused: /)
+    assert.match(h.agent.calls.cancel[0].cause.reason, /未出现有效交付/)
+    const settled = h.fake.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+    assert.match(settled[0], /"pauseReason":"missed-commitment"/)
+    assert.match(settled[0], /"unverifiedDone":\[\{"id":"k","title":"k","target":"ghost\.txt","reason":"missing"\}\]/)
+    // pre-step 下一次注入读取 lastBoardAudit，包含未兑现卡片与原因
+    const d = await h.fake.listeners.get('agent/pre-step')[0]({ agent: h.agent, messages: [], turn: 1, step: 4, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(d.messages.length, 0, '已暂停/非待检查点时不注入')
+  } finally { h.cleanup() }
+})
+
+test('glue timeline：回放历史不把旧 tree 计为本周期更新；实时到达的实质 tree 更新保留', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-board-replay-'))
+  try {
+    const history = [
+      { seq: 0, type: 'step/start', data: { turn: 1, step: 1 } },
+      { seq: 1, type: 'step/end', data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'plugin:timeline/tree', data: timelineTreeData([timelineTask('a')], { tasks: ['a'] }) },
+    ]
+    // 场景A：首次事件是实时 step/start，回放跳过它；随后实时 tree 更新，检查点结算应为 updated:true
+    const fake = makeFakeCtx()
+    createPlugin(makeFakeDefiner()).apply(fake.ctx, normalizeConfig({ mode: 'report', checkpointSource: 'timeline', firstCheckpointSteps: 1, repeatIntervalSteps: 2, deliverableRoots: [] }))
+    const session = makeSession('s2', dir, [...history])
+    const agent = makeAgent(session)
+    fake.state.agents.set('s2', agent)
+    const push = (type, data) => { const e = { type, data, seq: session.log.length, time: Date.now() }; session.log.push(e); session.seq = session.log.length; fake.emit('session/event', session, e) }
+    push('step/start', { turn: 1, step: 2 })
+    push('plugin:timeline/tree', timelineTreeData([timelineTask('a', { status: 'done', done: [1, 1], note: 'ok' })], { tasks: ['a'] }))
+    push('step/end', { turn: 1, step: 2 })
+    const settled = fake.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+    assert.equal(settled.length, 1)
+    assert.match(settled[0], /"board":\{"updated":true/)
+    // 场景B：首次创建经 pre-step（无 liveEvent），回放后 boardUpdateSeen 必须为 false；随后第一个检查点无更新 → updated:false
+    const fake2 = makeFakeCtx()
+    createPlugin(makeFakeDefiner()).apply(fake2.ctx, normalizeConfig({ mode: 'report', checkpointSource: 'timeline', firstCheckpointSteps: 1, repeatIntervalSteps: 2, deliverableRoots: [] }))
+    const history2 = [
+      { seq: 0, type: 'step/start', data: { turn: 1, step: 1 } },
+      { seq: 1, type: 'step/end', data: { turn: 1, step: 1 } },
+      { seq: 2, type: 'plugin:timeline/tree', data: timelineTreeData([timelineTask('a')], { tasks: ['a'] }) },
+    ]
+    const session2 = makeSession('s3', dir, [...history2])
+    const agent2 = makeAgent(session2)
+    fake2.state.agents.set('s3', agent2)
+    await fake2.listeners.get('agent/pre-step')[0]({ agent: agent2, messages: [], turn: 1, step: 2, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    const push2 = (type, data) => { const e = { type, data, seq: session2.log.length, time: Date.now() }; session2.log.push(e); session2.seq = session2.log.length; fake2.emit('session/event', session2, e) }
+    push2('step/start', { turn: 1, step: 2 })
+    push2('step/end', { turn: 1, step: 2 })
+    const settled2 = fake2.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+    assert.match(settled2[0], /"board":\{"updated":false/)
+    assert.match(settled2[0], /"pauseReason":"missing-board-update"/)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('glue timeline：全新会话首条实时事件为 step/end 时不误判重启；快照含历史 step/end 时降级为 unverifiableDone', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-board-fresh-'))
+  try {
+    const doneCard = [timelineTask('k', { status: 'done', done: [1, 1], note: 'x', details: 'target: ghost.txt' })]
+    // 重启降级场景：目标文件存在但内容不在 delivered（delivered 只含重启后的新写入），才落入 unverified-after-restart
+    fs.writeFileSync(path.join(dir, 'present.txt'), 'old delivery')
+    const restartCard = [timelineTask('k', { status: 'done', done: [1, 1], note: 'x', details: 'target: present.txt' })]
+    // 全新会话：先 step/start 再 step/end（同一会话实时首事件为 step/start），继续到检查点
+    const fake = makeFakeCtx()
+    createPlugin(makeFakeDefiner()).apply(fake.ctx, normalizeConfig({ mode: 'report', checkpointSource: 'timeline', firstCheckpointSteps: 1, repeatIntervalSteps: 2, deliverableRoots: [dir] }))
+    const session = makeSession('s4', dir, [])
+    const agent = makeAgent(session)
+    fake.state.agents.set('s4', agent)
+    const push = (type, data) => { const e = { type, data, seq: session.log.length, time: Date.now() }; session.log.push(e); session.seq = session.log.length; fake.emit('session/event', session, e) }
+    push('step/start', { turn: 1, step: 1 }); push('step/end', { turn: 1, step: 1 })
+    push('step/start', { turn: 1, step: 2 })
+    push('plugin:timeline/tree', timelineTreeData(doneCard, { tasks: ['k'] }))
+    push('step/end', { turn: 1, step: 2 })
+    const settled = fake.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+    assert.match(settled[0], /"unverifiedDone":\[\{"id":"k"/)
+    assert.match(settled[0], /"unverifiableDone":\[\]/)
+    // 首条实时事件就是 step/end（宿主已把它 commit 进快照）：回放跳过它，仍不降级
+    const fake3 = makeFakeCtx()
+    createPlugin(makeFakeDefiner()).apply(fake3.ctx, normalizeConfig({ mode: 'report', checkpointSource: 'timeline', firstCheckpointSteps: 1, repeatIntervalSteps: 2, deliverableRoots: [dir] }))
+    const session3 = makeSession('s6', dir, [])
+    const agent3 = makeAgent(session3)
+    fake3.state.agents.set('s6', agent3)
+    const e0 = { seq: 0, type: 'step/end', data: { turn: 1, step: 1 }, time: Date.now() }
+    session3.log.push(e0); session3.seq = 1; fake3.emit('session/event', session3, e0)
+    const push3 = (type, data) => { const e = { type, data, seq: session3.log.length, time: Date.now() }; session3.log.push(e); session3.seq = session3.log.length; fake3.emit('session/event', session3, e) }
+    // 此步 end 无 step/start 会被 onStepEnd 忽略；再补一个完整普通步后进入检查点
+    push3('step/start', { turn: 1, step: 2 }); push3('step/end', { turn: 1, step: 2 })
+    push3('step/start', { turn: 1, step: 3 })
+    push3('plugin:timeline/tree', timelineTreeData(doneCard, { tasks: ['k'] }))
+    push3('step/end', { turn: 1, step: 3 })
+    const settled3 = fake3.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+    assert.equal(settled3.length, 1)
+    assert.match(settled3[0], /"unverifiedDone":\[\{"id":"k"/)
+    assert.match(settled3[0], /"unverifiableDone":\[\]/)
+    // 历史含 step/end（此处经 pre-step 首次创建，无 liveEvent）→ deliveredRecovered=false；虚拟 done 卡进 unverifiableDone，enforce 下不暂停
+    const fake2 = makeFakeCtx()
+    createPlugin(makeFakeDefiner()).apply(fake2.ctx, normalizeConfig({ mode: 'enforce', checkpointSource: 'timeline', firstCheckpointSteps: 1, repeatIntervalSteps: 2, deliverableRoots: [dir] }))
+    const session2 = makeSession('s5', dir, [
+      { seq: 0, type: 'step/start', data: { turn: 1, step: 1 } }, { seq: 1, type: 'step/end', data: { turn: 1, step: 1 } },
+    ])
+    const agent2 = makeAgent(session2)
+    fake2.state.agents.set('s5', agent2)
+    await fake2.listeners.get('agent/pre-step')[0]({ agent: agent2, messages: [], turn: 1, step: 2, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    const push2 = (type, data) => { const e = { type, data, seq: session2.log.length, time: Date.now() }; session2.log.push(e); session2.seq = session2.log.length; fake2.emit('session/event', session2, e) }
+    push2('step/start', { turn: 1, step: 2 })
+    push2('plugin:timeline/tree', timelineTreeData(restartCard, { tasks: ['k'] }))
+    push2('step/end', { turn: 1, step: 2 })
+    await Promise.resolve()
+    const settled2 = fake2.logs.filter(([, m]) => m.includes('step settled') && m.includes('"checkpoint":true')).map(([, m]) => m)
+    assert.equal(settled2.length, 1)
+    assert.match(settled2[0], /"unverifiableDone":\[\{"id":"k","title":"k","target":"present\.txt","reason":"unverified-after-restart"\}\]/)
+    assert.match(settled2[0], /"unverifiedDone":\[\]/)
+    assert.equal(agent2.calls.cancel.length, 0, '重启降级后不因历史 done 卡暂停')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('glue timeline：loop_escape_report 被提前拒绝，不创建会话条目、不写 lastReport；validateReport 直接调用同样被拒', async () => {
+  const h = await setup({ config: { checkpointSource: 'timeline' } })
+  try {
+    const tool = h.fake.tools.get('loop_escape_report')
+    const good = { evidence: [], decisions: [], outcome: 'no_progress', nextAction: { summary: '继续' } }
+    await assert.rejects(() => tool.execute(good, { agent: h.agent, callId: 'c1' }), err => err.name === 'ToolArgsError' && err.violations.some(v => v.includes('checkpointSource is timeline')))
+    for (const args of [good, null, 'str', []]) {
+      const r = validateReport(args, { checkpointSource: 'timeline', cwd: h.dir, deliverableRoots: [] })
+      assert.equal(r.ok, false)
+      assert.deepEqual(r.violations, ['checkpointSource is timeline: loop_escape_report is not used; update the Timeline board with timeline_tasks'])
+    }
+    const h2 = await setup({ config: { checkpointSource: 'report' } })
+    try {
+      const out = await h2.fake.tools.get('loop_escape_report').execute(good, { agent: h2.agent, callId: 'c2' })
+      assert.equal(out.accepted, true)
+    } finally { h2.cleanup() }
+  } finally { h.cleanup() }
+})
+
+// ---- OPS 工具写入归属（PTC 派发旁听）----
+// 构造一次直接 PTC 调用的起始事件；nested 时 parentCallId 指向上一级 subCallId。
+function opsStart(callId, name, args, { nested = false, rootId = 'root-1' } = {}) {
+  return {
+    type: 'tool/ptc-dispatch-start',
+    data: {
+      rootCallId: rootId,
+      parentCallId: nested ? rootId + '|outer' : rootId,
+      subCallId: callId,
+      name,
+      arguments: args,
+    },
+  }
+}
+function opsEnd(callId, name, args, { isError = false, rootId = 'root-1' } = {}) {
+  return {
+    type: 'tool/ptc-dispatch',
+    data: { rootCallId: rootId, parentCallId: rootId, subCallId: callId, name, arguments: args, isError, content: [] },
+  }
+}
+function settledLogs(fake) {
+  return fake.logs.map(([, m]) => m).filter(m => m.includes('step settled')).map(m => JSON.parse(m.slice(m.indexOf('{'))))
+}
+
+test('OPS 归属：ops_write_file 直接 PTC 调用在写入前抓基线，新建与覆盖都结算为有效交付', async () => {
+  const h = await setup({ config: { mode: 'observe', deliverableRoots: ['.'], firstCheckpointSteps: 10, repeatIntervalSteps: 10, maxStepsPerTurn: 100 } })
+  try {
+    const created = path.join(h.dir, 'deliverables', 'new.txt')
+    const overwritten = path.join(h.dir, 'deliverables', 'old.txt')
+    fs.mkdirSync(path.dirname(created), { recursive: true })
+    fs.writeFileSync(overwritten, 'old\n')
+    h.deliver('step/start', { turn: 1, step: 1 })
+    // 第一条：相对路径新建（expectedRevision: 'absent'）
+    const a1 = { path: 'deliverables/new.txt', content: 'hello\n', expectedRevision: 'absent' }
+    h.deliver(opsStart('root-1|root-1:ptc:1', 'ops_write_file', a1).type, opsStart('root-1|root-1:ptc:1', 'ops_write_file', a1).data)
+    fs.writeFileSync(created, 'hello\n')
+    h.deliver(opsEnd('root-1|root-1:ptc:1', 'ops_write_file', a1).type, opsEnd('root-1|root-1:ptc:1', 'ops_write_file', a1).data)
+    // 第二条：绝对路径覆盖
+    const a2 = { path: overwritten, content: 'new\n', expectedRevision: 'any' }
+    h.deliver(opsStart('root-1|root-1:ptc:2', 'ops_write_file', a2).type, opsStart('root-1|root-1:ptc:2', 'ops_write_file', a2).data)
+    fs.writeFileSync(overwritten, 'new\n')
+    h.deliver(opsEnd('root-1|root-1:ptc:2', 'ops_write_file', a2).type, opsEnd('root-1|root-1:ptc:2', 'ops_write_file', a2).data)
+    h.deliver('step/end', { turn: 1, step: 1 })
+    const settled = settledLogs(h.fake)
+    assert.equal(settled.length, 1)
+    assert.equal(settled[0].deliveries, 2, '两条 ops_write_file 都应在 step/end 结算为有效交付')
+    assert.equal(settled[0].nonSettled, 0)
+    // 有效交付后无交付步数清零，且 observe 模式不暂停
+    assert.equal(settled[0].stepsSinceProgress, 0)
+    await Promise.resolve()
+    assert.equal(h.agent.calls.cancel.length, 0)
+  } finally { h.cleanup() }
+})
+
+test('OPS 归属：ops_edit_file 老文件改写结算为有效交付，未产生哈希变化的 dryRun 跳过且不读基线', async () => {
+  const h = await setup({ config: { mode: 'observe', deliverableRoots: ['.'], firstCheckpointSteps: 10, repeatIntervalSteps: 10, maxStepsPerTurn: 100 } })
+  try {
+    const file = path.join(h.dir, 'note.md')
+    fs.writeFileSync(file, 'line one\n')
+    h.deliver('step/start', { turn: 1, step: 1 })
+    const args = { path: file, expectedRevision: 'any', edits: [{ oldText: 'line one', newText: 'line two' }] }
+    const s = opsStart('root-1|root-1:ptc:1', 'ops_edit_file', args)
+    h.deliver(s.type, s.data)
+    fs.writeFileSync(file, 'line two\n')
+    const e = opsEnd('root-1|root-1:ptc:1', 'ops_edit_file', args)
+    h.deliver(e.type, e.data)
+    h.deliver('step/end', { turn: 1, step: 1 })
+    let settled = settledLogs(h.fake)
+    assert.equal(settled[0].deliveries, 1)
+    assert.equal(settled[0].nonSettled, 0)
+    // dryRun 预览：不记录写入意图（即使文件碰巧被写成别的哈希也不归属）
+    h.deliver('step/start', { turn: 1, step: 2 })
+    const dryArgs = { path: file, expectedRevision: 'any', dryRun: true, edits: [{ oldText: 'line two', newText: 'line three' }] }
+    const ds = opsStart('root-1|root-1:ptc:2', 'ops_edit_file', dryArgs)
+    h.deliver(ds.type, ds.data)
+    fs.writeFileSync(file, 'line three\n')
+    const de = opsEnd('root-1|root-1:ptc:2', 'ops_edit_file', dryArgs)
+    h.deliver(de.type, de.data)
+    h.deliver('step/end', { turn: 1, step: 2 })
+    settled = settledLogs(h.fake)
+    assert.equal(settled[1].deliveries, 0, 'dryRun 不归属')
+    assert.equal(settled[1].nonSettled, 0, 'dryRun 连写入意图都不记录')
+  } finally { h.cleanup() }
+})
+
+test('OPS 归属边界：isError 失败、嵌套 PTC、白名单外工具均不记意图不算交付', async () => {
+  const h = await setup({ config: { mode: 'observe', deliverableRoots: ['.'], firstCheckpointSteps: 10, repeatIntervalSteps: 10, maxStepsPerTurn: 100 } })
+  try {
+    const file = path.join(h.dir, 'x.txt')
+    fs.writeFileSync(file, 'old\n')
+    h.deliver('step/start', { turn: 1, step: 1 })
+    // 失败调用：工具管线判定错误前/后落盘均不算（callStatus=error → write-failed）
+    const a1 = { path: file, content: 'v1', expectedRevision: 'any' }
+    const s1 = opsStart('root-1|root-1:ptc:1', 'ops_write_file', a1)
+    h.deliver(s1.type, s1.data)
+    fs.writeFileSync(file, 'v1\n')
+    const e1 = opsEnd('root-1|root-1:ptc:1', 'ops_write_file', a1, { isError: true })
+    h.deliver(e1.type, e1.data)
+    // 嵌套层级：parentCallId 不是 rootCallId → 直接跳过，无意图
+    const a2 = { path: file, content: 'v2', expectedRevision: 'any' }
+    const s2 = opsStart('root-1|root-1:ptc:2', 'ops_write_file', a2, { nested: true })
+    h.deliver(s2.type, s2.data)
+    fs.writeFileSync(file, 'v2\n')
+    const e2 = opsEnd('root-1|root-1:ptc:2', 'ops_write_file', a2)
+    h.deliver(e2.type, e2.data)
+    // 白名单外：ops_bash、ops_replace、ops_copy
+    for (const [i, name] of [['3', 'ops_bash'], ['4', 'ops_replace'], ['5', 'ops_copy']]) {
+      const s = opsStart('root-1|root-1:ptc:' + i, name, { path: file, to: file + '.bak', command: 'echo hi' })
+      h.deliver(s.type, s.data)
+      const e = opsEnd('root-1|root-1:ptc:' + i, name, { path: file, to: file + '.bak', command: 'echo hi' })
+      h.deliver(e.type, e.data)
+    }
+    h.deliver('step/end', { turn: 1, step: 1 })
+    const settled = settledLogs(h.fake)
+    assert.equal(settled[0].deliveries, 0)
+    // 仅失败的 ops_write_file 产生了 1 条意图（结算为 write-failed）；嵌套与白名单外不记意图
+    assert.equal(settled[0].nonSettled, 1)
+    // 仅失败的 ops_write_file 有工具调用记录（onToolCall 记录全部 PTC 调用）
+    const settledAll = h.fake.logs.map(([, m]) => m)
+    assert.equal(settled.length, 1)
+  } finally { h.cleanup() }
+})
+
+test('OPS 归属预过滤：根外与 ignored 路径不读基线但保留意图，结算为 outside-roots / ignored', async () => {
+  const calls = []
+  const h = await setup({
+    config: { mode: 'observe', deliverableRoots: ['deliverables'], ignoredRoots: ['ignored-dir'], firstCheckpointSteps: 10, repeatIntervalSteps: 10, maxStepsPerTurn: 100 },
+    deps: { inspectFile: (abs, max) => { calls.push(abs); return inspectFileForProgress(abs, max) } },
+  })
+  try {
+    const inside = path.join(h.dir, 'deliverables', 'ok.txt')
+    const outside = path.join(h.dir, 'outside.txt')
+    const ignored = path.join(h.dir, 'deliverables', 'ignored-dir', 'skip.txt')
+    fs.mkdirSync(path.dirname(inside), { recursive: true })
+    fs.mkdirSync(path.dirname(ignored), { recursive: true })
+    fs.writeFileSync(inside, 'old'); fs.writeFileSync(outside, 'old'); fs.writeFileSync(ignored, 'old')
+    h.deliver('step/start', { turn: 1, step: 1 })
+    const fire = (n, abs) => {
+      const args = { path: abs, content: 'new\n', expectedRevision: 'any' }
+      const s = opsStart('root-1|root-1:ptc:' + n, 'ops_write_file', args)
+      h.deliver(s.type, s.data)
+      fs.writeFileSync(abs, 'new-' + n + '\n')
+      const e = opsEnd('root-1|root-1:ptc:' + n, 'ops_write_file', args)
+      h.deliver(e.type, e.data)
+    }
+    fire(1, inside)
+    assert.deepEqual(calls, [inside], '只有根内未忽略路径在基线捕获时读取')
+    fire(2, outside)
+    fire(3, ignored)
+    assert.deepEqual(calls, [inside], '根外与 ignored 路径不读基线')
+    h.deliver('step/end', { turn: 1, step: 1 })
+    const settled = settledLogs(h.fake)
+    assert.equal(settled[0].deliveries, 1, '仅根内未忽略路径结算')
+    assert.equal(settled[0].nonSettled, 2, '根外与 ignored 各记一条未结算')
+  } finally { h.cleanup() }
+})
+
+test('OPS 归属去重与封顶：同一 subCallId 同一路径重复 start 只记一条意图；超过 MAX_WRITE_INTENTS 后告警一次', async () => {
+  const h = await setup({ config: { mode: 'observe', deliverableRoots: ['.'], firstCheckpointSteps: 10, repeatIntervalSteps: 10, maxStepsPerTurn: 100 } })
+  try {
+    const file = path.join(h.dir, 'dup.txt')
+    fs.writeFileSync(file, 'old\n')
+    h.deliver('step/start', { turn: 1, step: 1 })
+    const args = { path: file, content: 'new\n', expectedRevision: 'any' }
+    for (let k = 0; k < 2; k += 1) {
+      const s = opsStart('root-1|root-1:ptc:1', 'ops_write_file', args)
+      h.deliver(s.type, s.data)
+    }
+    fs.writeFileSync(file, 'new\n')
+    const e = opsEnd('root-1|root-1:ptc:1', 'ops_write_file', args)
+    h.deliver(e.type, e.data)
+    h.deliver('step/end', { turn: 1, step: 1 })
+    let settled = settledLogs(h.fake)
+    assert.equal(settled[0].deliveries, 1)
+    assert.equal(settled[0].nonSettled, 0, '重复 start 不产生第二条意图')
+    // 封顶：单步 70 次不同调用
+    h.deliver('step/start', { turn: 1, step: 2 })
+    for (let i = 0; i < 70; i += 1) {
+      const a = { path: path.join(h.dir, 'many-' + i + '.txt'), content: 'x', expectedRevision: 'absent' }
+      const s = opsStart('root-1|root-1:ptc:' + (100 + i), 'ops_write_file', a)
+      h.deliver(s.type, s.data)
+    }
+    const capWarns = h.fake.logs.filter(([, m]) => m.includes('write intent cap 64'))
+    assert.equal(capWarns.length, 1, '封顶告警只记录一次')
+    h.deliver('step/end', { turn: 1, step: 2 })
+    settled = settledLogs(h.fake)
+    assert.equal(settled[1].nonSettled, 64, '最多记录 64 条 OPS 写入意图')
+  } finally { h.cleanup() }
+})
+
+test('OPS 归属：tool/call 直接调用形态（非 PTC）同样补记，且 started 在 step 之外或参数非法时跳过', async () => {
+  const h = await setup({ config: { mode: 'observe', deliverableRoots: ['.'], firstCheckpointSteps: 10, repeatIntervalSteps: 10, maxStepsPerTurn: 100 } })
+  try {
+    const file = path.join(h.dir, 'direct.txt')
+    fs.writeFileSync(file, 'old\n')
+    // step 之外：不记意图
+    const a0 = { path: file, content: 'x', expectedRevision: 'any' }
+    const out0 = opsStart('call_0', 'ops_write_file', a0, { rootId: 'call_0' })
+    h.deliver('tool/call', { turn: 1, step: 1, callId: 'call_0', name: 'ops_write_file', arguments: a0 })
+    h.deliver('step/end', { turn: 1, step: 1 }) // 尚未 step/start，onStepEnd 忽略
+    assert.equal(settledLogs(h.fake).length, 0)
+    h.deliver('step/start', { turn: 1, step: 1 })
+    // arguments 为 JSON 字符串（tool/call 日志形态）
+    h.deliver('tool/call', { turn: 1, step: 1, callId: 'call_1', name: 'ops_write_file', arguments: JSON.stringify(a0) })
+    fs.writeFileSync(file, 'direct-new\n')
+    h.deliver('tool/result', { turn: 1, step: 1, message: { id: 'res-call_1', role: 'tool', toolCallId: 'call_1', content: [], isError: false } })
+    // 非法参数：数组、缺 path、dryRun —— 均跳过
+    for (const [cid, args] of [['call_2', []], ['call_3', { content: 'x' }], ['call_4', { path: '', content: 'x' }], ['call_5', 'not-json'], ['call_6', { path: file, dryRun: true }]]) {
+      h.deliver('tool/call', { turn: 1, step: 1, callId: cid, name: 'ops_write_file', arguments: args })
+    }
+    h.deliver('step/end', { turn: 1, step: 1 })
+    const settled = settledLogs(h.fake)
+    assert.equal(settled.length, 1)
+    assert.equal(settled[0].deliveries, 1)
+    assert.equal(settled[0].nonSettled, 0, '非法/缺 path/dryRun 参数均不记意图')
   } finally { h.cleanup() }
 })

@@ -5,7 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { normalizeConfig } from '../lib/config.js'
 import {
-  checkpointText, resolveRules, resolveCompactionReminder, DEFAULT_RULES_ZH, DEFAULT_RULES_EN,
+  checkpointText, boardCheckpointText, resolveRules, resolveCompactionReminder, DEFAULT_RULES_ZH, DEFAULT_RULES_EN,
   COMPACTION_REMINDER_ZH, COMPACTION_REMINDER_EN,
 } from '../lib/i18n.js'
 
@@ -144,4 +144,71 @@ test('resolveRules 默认中英文与 rulesText 覆盖；压缩提醒按语言�
   assert.equal(resolveRules({ prompt: { rulesText: '   ' } }, 'en'), DEFAULT_RULES_EN + '\n')
   assert.equal(resolveCompactionReminder('zh'), COMPACTION_REMINDER_ZH)
   assert.equal(resolveCompactionReminder('en'), COMPACTION_REMINDER_EN)
+})
+
+test('boardCheckpointText：中英文结构、首行 target 指令、每卡上限与 report 附句', () => {
+  const config = baseConfig({ checkpointSource: 'timeline', boardMaxTargetsPerTask: 5, mode: 'report' })
+  const state = baseState({ checkpointCount: 2, stepsSinceProgress: 12, lastBoardAudit: null })
+  const zh = boardCheckpointText(config, 'zh', state, true)
+  const en = boardCheckpointText(config, 'en', state, true)
+  assert.match(zh, /^【loop-escape 看板检查点】/)
+  assert.match(en, /^\[loop-escape board checkpoint\]/)
+  assert.match(zh, /第 3 个检查点/)
+  assert.match(en, /checkpoint step #3/)
+  assert.match(zh, /连续 12 个模型步骤/)
+  assert.match(en, /12 consecutive model steps/)
+  assert.match(zh, /timeline_tasks/)
+  assert.match(zh, /details 首行 target: 相对路径/)
+  assert.match(en, /target: <relative path> on the first line/)
+  assert.match(zh, /每卡最多 5 个/)
+  assert.match(en, /at most 5 target/)
+  assert.match(zh, /没有 target: 的卡只做展示/)
+  assert.match(zh, /首次检查点|尚未结算/)
+  assert.match(zh, /硬上限：120 步、8 个检查点、4 个无交付检查点/)
+  assert.match(en, /Hard limits: 120 steps, 8 checkpoints, 4 barren checkpoints/)
+  assert.match(zh, /当前为 report 模式（只收报告，不暂停）/)
+  assert.match(en, /Mode is report \(collect-only, no pause\)/)
+  // enforce 无 report 附句
+  const enf = boardCheckpointText(baseConfig({ checkpointSource: 'timeline', mode: 'enforce' }), 'zh', state, true)
+  assert.ok(!enf.includes('当前为 report 模式'))
+})
+
+test('boardCheckpointText：deliverableRoots 为空与 boardVerification=false 均说明未核验，report 附句保留', () => {
+  const state = baseState({ lastBoardAudit: null })
+  const noRootsZh = boardCheckpointText(baseConfig({ checkpointSource: 'timeline', deliverableRoots: [] }), 'zh', state, false)
+  assert.match(noRootsZh, /进展核验未启用：deliverableRoots 留空，卡片状态只展示不核验/)
+  assert.ok(!noRootsZh.includes('进展核验已启用'))
+  const noRootsEn = boardCheckpointText(baseConfig({ checkpointSource: 'timeline', deliverableRoots: [] }), 'en', state, false)
+  assert.match(noRootsEn, /Progress verification is NOT enabled: deliverableRoots is empty/)
+  const offZh = boardCheckpointText(baseConfig({ checkpointSource: 'timeline', boardVerification: false }), 'zh', state, true)
+  assert.match(offZh, /看板核验已关闭（boardVerification=false）/)
+})
+
+test('boardCheckpointText：lastBoardAudit 非空时列出未兑现/重启不可核验/阻塞/暂停与已确认数量', () => {
+  const audit = {
+    enabled: true, declaredDone: ['k1', 'k2', 'k3', 'k4'], verifiedDone: ['k1', 'k2'],
+    unverifiedDone: [{ id: 'k3', title: '实现模块', target: 'src/a.js', reason: 'missing' }],
+    unverifiableDone: [{ id: 'k4', title: '旧卡', target: 'src/b.js', reason: 'unverified-after-restart' }],
+    backedActive: ['a1'],
+    blocked: [{ id: 'b1', title: '待选方案', note: '缺少用户选择' }],
+    paused: [{ id: 'p1', title: '等数据', note: '接口未就绪' }],
+  }
+  const state = baseState({ lastBoardAudit: audit })
+  const zh = boardCheckpointText(baseConfig({ checkpointSource: 'timeline', mode: 'report' }), 'zh', state, true)
+  assert.match(zh, /核验开/)
+  assert.match(zh, /已确认 done 2 张，未兑现 1 张，重启后无法核验 1 张，blocked 1 张，paused 1 张/)
+  assert.match(zh, /已确认交付的卡片：k1、k2/)
+  assert.match(zh, /有据可查的进行中卡片：a1/)
+  assert.match(zh, /未兑现的卡片：k3「实现模块」 目标 src\/a\.js（文件缺失）/)
+  assert.match(zh, /重启后无法核验（仅提示，不参与暂停）：k4「旧卡」 目标 src\/b\.js/)
+  assert.match(zh, /blocked 卡片：b1「待选方案」：缺少用户选择/)
+  assert.match(zh, /paused 卡片：p1「等数据」：接口未就绪/)
+  assert.match(zh, /当前为 report 模式（只收报告，不暂停）/)
+  const en = boardCheckpointText(baseConfig({ checkpointSource: 'timeline' }), 'en', state, true)
+  assert.match(en, /Unverified done cards: k3「实现模块」 target=src\/a\.js \(missing\)/)
+  assert.match(en, /Unverifiable after restart \(informational only, no pause\): k4「旧卡」 target=src\/b\.js/)
+  assert.match(en, /Paused cards: p1「等数据」: 接口未就绪/)
+  // enabled=false 时写 verification off，且不出现停用措辞
+  const off = boardCheckpointText(baseConfig({ checkpointSource: 'timeline' }), 'zh', baseState({ lastBoardAudit: { ...audit, enabled: false } }), true)
+  assert.match(off, /核验关/)
 })

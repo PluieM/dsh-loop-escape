@@ -57,13 +57,14 @@ test('空配置经 schema 解析后规整结果与 DEFAULTS 完全一致', () =>
   assert.deepEqual(normalizeConfig(parsed), { ...DEFAULTS })
 })
 
-test('根 schema 与 enabled/telemetry 保持普通字段，其余 17 个字段为 volatile', () => {
+test('根 schema 与 enabled/telemetry 保持普通字段，其余 20 个字段为 volatile', () => {
   assert.equal(Config.meta.volatile, undefined)
   assert.equal(Config.dict.enabled.meta.volatile, undefined)
   assert.equal(Config.dict.telemetry.meta.volatile, undefined)
   const volatileKeys = Object.entries(Config.dict).filter(([, node]) => node.meta.volatile === true).map(([key]) => key)
   const expected = [
-    'mode', 'firstCheckpointSteps', 'repeatIntervalSteps', 'maxStepsPerTurn', 'maxCheckpointsPerTurn',
+    'mode', 'checkpointSource', 'boardVerification', 'boardMaxTargetsPerTask',
+    'firstCheckpointSteps', 'repeatIntervalSteps', 'maxStepsPerTurn', 'maxCheckpointsPerTurn',
     'maxBarrenCheckpoints', 'noProgressPauseAfter', 'pauseOnMissedCommitment', 'pauseOnMissingReport',
     'pauseOnNeedUser', 'pauseGoalRounds', 'exemptKinds', 'deliverableRoots', 'ignoredRoots',
     'maxHashFileBytes', 'prompt', 'ui',
@@ -232,4 +233,39 @@ test('清单声明 ./client 导出、web 客户端平台与 schemastery peer 依
   assert.match(pkg.peerDependencies['@deepseek-ai/schemastery'], /^>=3\.18\.5 <4\.0\.0$/)
   assert.ok(pkg.files.includes('lib/'))
   assert.ok(fs.existsSync(path.join(ROOT, pkg.exports['./client'])))
+})
+
+test('checkpointSource / boardVerification / boardMaxTargetsPerTask 的规整、审计与 volatile 标记', () => {
+  // 默认值与合法边界
+  const base = normalizeConfig({})
+  assert.equal(base.checkpointSource, 'report')
+  assert.equal(base.boardVerification, true)
+  assert.equal(base.boardMaxTargetsPerTask, 8)
+  assert.equal(normalizeConfig({ checkpointSource: 'timeline' }).checkpointSource, 'timeline')
+  assert.equal(normalizeConfig({ boardVerification: false }).boardVerification, false)
+  assert.equal(normalizeConfig({ boardMaxTargetsPerTask: 1 }).boardMaxTargetsPerTask, 1)
+  assert.equal(normalizeConfig({ boardMaxTargetsPerTask: 32 }).boardMaxTargetsPerTask, 32)
+  assert.deepEqual(auditConfig({ checkpointSource: 'timeline', boardVerification: false, boardMaxTargetsPerTask: 32 }), [])
+  assert.deepEqual(auditConfig({ checkpointSource: 'report', boardVerification: true, boardMaxTargetsPerTask: 1 }), [])
+  // 非法值回退并各告警一条
+  const badSource = normalizeConfig({ checkpointSource: 'xxx' })
+  assert.equal(badSource.checkpointSource, 'report')
+  assert.ok(auditConfig({ checkpointSource: 'xxx' }).some(p => p.includes('checkpointSource=xxx') && p.includes('report')))
+  for (const bad of ['yes', 1, null, []]) {
+    assert.equal(normalizeConfig({ boardVerification: bad }).boardVerification, true, `boardVerification=${String(bad)} 应回退 true`)
+    assert.ok(auditConfig({ boardVerification: bad }).some(p => p.includes('boardVerification')), `boardVerification=${String(bad)} 应告警`)
+  }
+  for (const bad of [0, 33, -1, 1.5, '8', NaN]) {
+    assert.equal(normalizeConfig({ boardMaxTargetsPerTask: bad }).boardMaxTargetsPerTask, 8, `boardMaxTargetsPerTask=${String(bad)} 应回退 8`)
+    assert.ok(auditConfig({ boardMaxTargetsPerTask: bad }).some(p => p.includes('boardMaxTargetsPerTask') && p.includes('1–32')), `boardMaxTargetsPerTask=${String(bad)} 应告警`)
+  }
+  // schema 解析后三键为 volatile 引用
+  const parsed = Config({ checkpointSource: 'timeline', boardVerification: false, boardMaxTargetsPerTask: 16 })
+  for (const key of ['checkpointSource', 'boardVerification', 'boardMaxTargetsPerTask']) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} 应为 volatile`)
+  }
+  const normalized = normalizeConfig(parsed)
+  assert.equal(normalized.checkpointSource, 'timeline')
+  assert.equal(normalized.boardVerification, false)
+  assert.equal(normalized.boardMaxTargetsPerTask, 16)
 })

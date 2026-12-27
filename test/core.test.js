@@ -9,10 +9,10 @@ import fs from 'node:fs'
 import { normalizeConfig, auditConfig, DEFAULTS, MODES } from '../lib/config.js'
 import {
   createInitialState, reduce, isExempt, parseExemptKinds, INTERNAL, COMPACTION_NOTICE_SUMMARY,
-  PAUSE_HOOK_PREFIX, replay, evidenceRefExists, evidenceRefCheck,
+  PAUSE_HOOK_PREFIX, replay, evidenceRefExists, evidenceRefCheck, decideBoardCheckpoint,
 } from '../lib/core.js'
 import * as coreModule from '../lib/core.js'
-import { inspectFileForProgress, EMPTY_HASH, isIgnoredPath, resolveDeliverableTarget } from '../lib/delivery.js'
+import { inspectFileForProgress, EMPTY_HASH, isIgnoredPath, resolveDeliverableTarget, pathKey } from '../lib/delivery.js'
 import { validateReport } from '../lib/report.js'
 
 const CWD = path.join(os.tmpdir(), 'loop-escape-core-test')
@@ -616,4 +616,252 @@ test('无消费者的 STATE_VERSION/stateVersion 已移除', () => {
   assert.equal('STATE_VERSION' in coreModule, false)
   const state = createInitialState(cfg())
   assert.equal('stateVersion' in state, false)
+})
+
+// ---------------------------------------------------------------- 交付物看板（timeline 模式）
+function treeRecord(tasks, opts = {}) {
+  const seq = opts.seq ?? 0
+  const data = { version: 1, sessionId: 's', callId: 'c-' + seq, tree: { id: 'board-1', title: '看板', tasks } }
+  // 未传 receipt 时默认给非空对象（实质更新）；显式传 undefined 模拟建树记录（无 receipt 字段）；显式传 null 模拟空更新
+  if ('receipt' in opts) { if (opts.receipt !== undefined) data.receipt = opts.receipt } else data.receipt = { tasks: [] }
+  return { type: 'plugin:timeline/tree', seq, time: seq, data }
+}
+function boardTask(id, over = {}) {
+  return { id, parent: null, title: id, status: 'active', done: [0, 1], note: '', details: '', ...over }
+}
+const viaTimeline = { checkpointSource: 'timeline' }
+
+test('board 镜像：timeline 模式下仅 receipt 非 null 的 /tree 置 boardUpdateSeen；建树无 receipt、receipt:null、import 均不计', () => {
+  const config = cfg({ ...viaTimeline, deliverableRoots: [] })
+  let s = createInitialState(config)
+  const emit = (ev) => { s = reduce(s, ev, config, { cwd: CWD, hasGoals: true }) }
+  // 建树记录没有 receipt 字段（undefined）
+  emit(treeRecord([boardTask('a')], { receipt: undefined, seq: 1 }))
+  assert.equal(s.board.trees['board-1'].tasks.a.status, 'active')
+  assert.equal(s.boardUpdateSeen, false, '建树无 receipt 不计更新')
+  // receipt:null 的空更新不计
+  emit(treeRecord([boardTask('a')], { receipt: null, seq: 2 }))
+  assert.equal(s.boardUpdateSeen, false, 'receipt:null 不计更新')
+  // 实质更新：receipt 为非空对象
+  emit(treeRecord([boardTask('a', { status: 'done', done: [1, 1], note: 'ok' })], { receipt: { tasks: ['a'] }, seq: 3 }))
+  assert.equal(s.boardUpdateSeen, true)
+  assert.deepEqual(s.boardChangedTaskIds, ['a'])
+  assert.equal(s.board.trees['board-1'].updatedSeq, 3)
+  // select 不置更新标记
+  const buildOnly = { receipt: undefined, seq: 1 }
+  const s1 = replay([treeRecord([boardTask('a')], buildOnly), { type: 'plugin:timeline/select', seq: 2, data: { treeId: 'board-1' } }], config)
+  assert.equal(s1.boardUpdateSeen, false)
+  // import 折叠进镜像但不算实质更新
+  const s2 = replay([treeRecord([boardTask('a')], buildOnly), { type: 'plugin:timeline/import', seq: 2, data: { tree: { id: 'imp', title: '导入', tasks: [boardTask('i')] }, callId: 'c2' } }], config)
+  assert.equal(s2.boardUpdateSeen, false)
+  assert.equal(s2.board.activeTreeId, 'imp')
+  const s3 = replay([treeRecord([boardTask('a')], buildOnly), { type: 'plugin:timeline/remove', seq: 2, data: { treeId: 'board-1' } }], config)
+  assert.equal(s3.boardUpdateSeen, false)
+  assert.equal(s3.board.activeTreeId, null)
+})
+
+test('board 镜像：report 模式仍折叠镜像但不累计更新标记与变更卡 id', () => {
+  const config = cfg({ checkpointSource: 'report', deliverableRoots: [] })
+  const s = replay([treeRecord([boardTask('a', { status: 'done', done: [1, 1], note: 'ok' })], { receipt: { tasks: ['a'] }, seq: 1 })], config)
+  assert.equal(s.board.trees['board-1'].tasks.a.status, 'done')
+  assert.equal(s.boardUpdateSeen, false)
+  assert.deepEqual(s.boardChangedTaskIds, [])
+})
+
+test('resetCycle 清本轮字段但保留 board/delivered；sawEffectiveDelivery 同时清 boardUpdateSeen 与 boardChangedTaskIds', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-board-cycle-'))
+  try {
+    let hash = 'h0'
+    const h = makeHarness({ ...viaTimeline, firstCheckpointSteps: 4, repeatIntervalSteps: 5, maxStepsPerTurn: 100, maxBarrenCheckpoints: 9, deliverableRoots: [dir], ignoredRoots: [] }, { cwd: dir, inspectFile: () => ({ kind: 'file', hash }) })
+    const writeStep = (step, callId, baseline, after) => {
+      hash = after
+      h.stepStart(1, step)
+      h.emit(INTERNAL.WRITE_INTENT, { callId, path: path.join(dir, 'd.js'), tool: 'write', baseline, turn: 1, step })
+      h.toolCall(1, step, callId, 'write', { file_path: 'd.js' })
+      h.toolResult(1, step, callId, { id: `res-${callId}` })
+      h.stepEnd(1, step)
+    }
+    const key = pathKey(path.join(dir, 'd.js'))
+    // 第一周期：有效交付写入 m1
+    writeStep(1, 'w1', { kind: 'missing' }, 'm1')
+    assert.deepEqual(h.state.delivered[key], ['m1'])
+    // 实质更新：done 卡变动 → boardUpdateSeen 与 changedTaskIds 记入
+    h.emit('plugin:timeline/tree', treeRecord([boardTask('a', { status: 'done', done: [1, 1], note: 'ok' })], { receipt: { tasks: ['a'] }, seq: 10 }).data)
+    assert.equal(h.state.boardUpdateSeen, true)
+    assert.deepEqual(h.state.boardChangedTaskIds, ['a'])
+    // 下一有效交付开启新周期：两个字段一并清空，board 与 delivered 保留，delivered 只追加
+    writeStep(2, 'w2', { kind: 'file', hash: 'm1' }, 'm2')
+    assert.equal(h.state.boardUpdateSeen, false)
+    assert.deepEqual(h.state.boardChangedTaskIds, [])
+    assert.ok(h.state.board.trees['board-1'])
+    assert.deepEqual(h.state.delivered[key], ['m1', 'm2'])
+    // 回退到已见哈希不算有效交付，不写入 delivered
+    writeStep(3, 'w3', { kind: 'file', hash: 'm2' }, 'm1')
+    assert.deepEqual(h.state.delivered[key], ['m1', 'm2'])
+    assert.ok(h.state.lastSettlement.nonSettled.some(x => x.reason === 'seen-hash-rollback'))
+    // 同哈希重复不追加
+    writeStep(4, 'w4', { kind: 'file', hash: 'm1' }, 'm1')
+    assert.deepEqual(h.state.delivered[key], ['m1', 'm2'])
+    // resetCycle（真实用户消息）：board/delivered 保留，本轮字段清零
+    h.emit('user/message', { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] })
+    assert.equal(h.state.boardUpdateSeen, false)
+    assert.deepEqual(h.state.boardChangedTaskIds, [])
+    assert.equal(h.state.lastBoardAudit, null)
+    assert.ok(h.state.board.trees['board-1'])
+    assert.deepEqual(h.state.delivered[key], ['m1', 'm2'])
+    assert.equal(h.state.deliveredRecovered, true)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('decideBoardCheckpoint：优先级、开关降级与 barrenOutcome 阈值', () => {
+  const config = normalizeConfig({ mode: 'enforce', checkpointSource: 'timeline', maxStepsPerTurn: 30, maxCheckpointsPerTurn: 8, maxBarrenCheckpoints: 2, pauseOnMissedCommitment: true, pauseOnNeedUser: true, pauseOnMissingReport: true })
+  const audit = (over = {}) => ({ enabled: true, declaredDone: [], verifiedDone: [], unverifiedDone: [], unverifiableDone: [], backedActive: [], blocked: [], paused: [], ...over })
+  const base = { barrenStreak: 0, stallStreak: 0, stepsSinceProgress: 1, checkpointCount: 1, boardChangedTaskIds: [] }
+  const missItem = { id: 'k', title: '卡片K', target: 'a.md', reason: 'missing' }
+  // 硬上限最先
+  assert.equal(decideBoardCheckpoint({ ...base, stepsSinceProgress: 30 }, config, audit({ unverifiedDone: [missItem] }), false).pauseReason, 'max-steps')
+  assert.equal(decideBoardCheckpoint({ ...base, checkpointCount: 8 }, config, audit({ paused: [{ id: 'p', title: 'P', note: 'n' }] }), true).pauseReason, 'max-checkpoints')
+  // missed-commitment 先于 paused/blocked/缺更新
+  const miss = decideBoardCheckpoint({ ...base, boardChangedTaskIds: ['k'] }, config, audit({ unverifiedDone: [missItem], paused: [{ id: 'p', title: 'P', note: '停' }] }), false)
+  assert.equal(miss.pauseReason, 'missed-commitment')
+  assert.match(miss.detail, /卡片K.*a\.md.*missing/)
+  // 开关关闭：降级为 barren 计数并保留 detail；到达上限判 barren 并带回 barrenStreak
+  const offCommit = normalizeConfig({ ...config, pauseOnMissedCommitment: false })
+  const d1 = decideBoardCheckpoint(base, offCommit, audit({ unverifiedDone: [missItem] }), false)
+  assert.equal(d1.pauseReason, null)
+  assert.equal(d1.barrenStreak, 1)
+  assert.equal(d1.stallStreak, 0)
+  assert.match(d1.detail, /未兑现/)
+  const d2 = decideBoardCheckpoint({ ...base, barrenStreak: 1 }, offCommit, audit({ unverifiedDone: [missItem] }), false)
+  assert.equal(d2.pauseReason, 'barren')
+  assert.equal(d2.barrenStreak, 2)
+  assert.match(d2.detail, /barrenStreak=2 >= 2.*未兑现/)
+  // paused 命中 changedTaskIds → stalled；未命中则忽略
+  assert.equal(decideBoardCheckpoint({ ...base, boardChangedTaskIds: ['p'] }, config, audit({ paused: [{ id: 'p', title: 'P', note: '等数据' }] }), true).pauseReason, 'stalled')
+  const ignoredOld = decideBoardCheckpoint(base, config, audit({ paused: [{ id: 'old', title: '旧', note: '旧停' }] }), true)
+  assert.equal(ignoredOld.pauseReason, null)
+  assert.equal(ignoredOld.barrenStreak, 1)
+  // blocked 命中：pauseOnNeedUser=true → need-user；false → 降级 barren 保留 detail
+  const blk = decideBoardCheckpoint({ ...base, boardChangedTaskIds: ['b'] }, config, audit({ blocked: [{ id: 'b', title: 'B', note: '请选方案' }] }), true)
+  assert.equal(blk.pauseReason, 'need-user')
+  assert.equal(blk.detail, '请选方案')
+  const offNeed = decideBoardCheckpoint({ ...base, boardChangedTaskIds: ['b'] }, normalizeConfig({ ...config, pauseOnNeedUser: false }), audit({ blocked: [{ id: 'b', title: 'B', note: '请选方案' }] }), true)
+  assert.equal(offNeed.pauseReason, null)
+  assert.equal(offNeed.barrenStreak, 1)
+  assert.equal(offNeed.detail, '请选方案')
+  // 缺更新：默认 missing-board-update；开关关闭 → barren 并保留 detail；有更新无问题 → barren 计数
+  assert.equal(decideBoardCheckpoint(base, config, audit(), false).pauseReason, 'missing-board-update')
+  const offMissing = decideBoardCheckpoint(base, normalizeConfig({ ...config, pauseOnMissingReport: false }), audit(), false)
+  assert.equal(offMissing.pauseReason, null)
+  assert.equal(offMissing.barrenStreak, 1)
+  assert.match(offMissing.detail, /receipt/)
+  const barren = decideBoardCheckpoint({ ...base, barrenStreak: 1 }, config, audit(), true)
+  assert.equal(barren.pauseReason, 'barren')
+  assert.equal(barren.barrenStreak, 2)
+  // 未达到阈值：顺延，stallStreak 清 0
+  const ok = decideBoardCheckpoint({ ...base, barrenStreak: 0, stallStreak: 1 }, config, audit(), true)
+  assert.deepEqual(ok, { pauseReason: null, barrenStreak: 1, stallStreak: 0 })
+  // 未达标且开关保持默认：missed-commitment 直接返回不再计 barren
+  assert.deepEqual(decideBoardCheckpoint(base, config, audit({ unverifiedDone: [{ id: 'k', title: 'K', target: 't', reason: 'empty' }] }), true), { pauseReason: 'missed-commitment', detail: '未兑现：K（t，empty）' })
+})
+
+test('timeline 检查点：无实质更新 → missing-board-update；有更新按 barren 计数；lastSettlement.board 字段齐全', () => {
+  const env = { cwd: CWD, hasGoals: true, inspectFile: () => ({ kind: 'file', hash: 'h1' }) }
+  const config = cfg({ ...viaTimeline, firstCheckpointSteps: 1, repeatIntervalSteps: 2, maxStepsPerTurn: 50, maxCheckpointsPerTurn: 10, maxBarrenCheckpoints: 4, deliverableRoots: [] })
+  // 周期1：没有更新记录 → missing-board-update（enforce）
+  let s = createInitialState(config)
+  let seq = 0
+  const ev = (type, data) => { seq += 1; s = reduce(s, { type, seq, time: seq, data }, config, env) }
+  ev('step/start', { turn: 1, step: 1 }); ev('step/end', { turn: 1, step: 1 })
+  assert.equal(s.pendingCheckpoint, true)
+  ev('step/start', { turn: 1, step: 2 })
+  assert.equal(s.inCheckpointStep, true)
+  ev('step/end', { turn: 1, step: 2 })
+  assert.equal(s.pendingPause.reason, 'missing-board-update')
+  assert.equal(s.lastSettlement.board.updated, false)
+  assert.equal(s.lastSettlement.board.enabled, false)
+  assert.deepEqual(s.lastSettlement.board.verifiedDone, [])
+  assert.equal(s.observations.boardCheckpoints, 1)
+  // 周期2（report 复核）：有实质更新、无 done 卡 → 正常 barren 计数并顺延
+  const reportCfg = normalizeConfig({ ...config, mode: 'report' })
+  let s2 = createInitialState(reportCfg)
+  seq = 0
+  const ev2 = (type, data) => { seq += 1; s2 = reduce(s2, { type, seq, time: seq, data }, reportCfg, env) }
+  ev2('step/start', { turn: 1, step: 1 }); ev2('step/end', { turn: 1, step: 1 })
+  ev2('step/start', { turn: 1, step: 2 })
+  ev2('plugin:timeline/tree', treeRecord([boardTask('a', { status: 'active', details: 'target: a.txt' })], { receipt: { tasks: ['a'] }, seq }).data)
+  ev2('step/end', { turn: 1, step: 2 })
+  assert.equal(s2.pendingPause, null)
+  assert.equal(s2.wouldPauseLog.length, 0)
+  assert.equal(s2.barrenStreak, 1)
+  assert.equal(s2.boardUpdateSeen, false, '结算后清更新标记')
+  assert.deepEqual(s2.boardChangedTaskIds, [])
+  assert.equal(s2.lastSettlement.board.updated, true)
+  assert.equal(s2.lastBoardAudit.enabled, false)
+  assert.deepEqual(Object.keys(s2.lastSettlement.board).sort(), ['backedActive', 'blocked', 'changedTaskIds', 'declaredDone', 'enabled', 'paused', 'unverifiableDone', 'unverifiedDone', 'updated', 'verifiedDone'])
+  assert.deepEqual(s2.lastSettlement.board.changedTaskIds, ['a'])
+})
+
+test('timeline 检查点：done 卡虚报 → missed-commitment；有效交付后 → verifiedDone；重启降级 → unverifiableDone 不暂停', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-escape-board-verify-'))
+  try {
+    const file = path.join(dir, 'out.txt')
+    fs.writeFileSync(file, 'done-content')
+    const realHash = () => inspectFileForProgress(file, 1048576).hash
+    const env = { cwd: dir, hasGoals: true, inspectFile: (abs, c) => inspectFileForProgress(abs, c.maxHashFileBytes) }
+    const baseCfg = { ...viaTimeline, mode: 'enforce', firstCheckpointSteps: 2, repeatIntervalSteps: 2, maxStepsPerTurn: 50, maxBarrenCheckpoints: 4, deliverableRoots: [dir], ignoredRoots: [] }
+    const doneTasks = [boardTask('k', { status: 'done', done: [1, 1], note: '完成', details: 'target: out.txt' })]
+    // firstCheckpointSteps=2：无交付时第 1、2 步为普通步（第 2 步结束置 pendingCheckpoint），第 3 步是检查点步；
+    // writeFirst=true 时第 1 步先做一次有效交付，计数清零后检查点顺延到第 4 步。
+    const run = (config, runEnv, { writeFirst = false } = {}) => {
+      let s = createInitialState(config)
+      let seq = 0
+      const ev = (type, data) => { seq += 1; s = reduce(s, { type, seq, time: seq, data }, config, runEnv) }
+      ev('step/start', { turn: 1, step: 1 })
+      if (writeFirst) {
+        ev(INTERNAL.WRITE_INTENT, { callId: 'w1', path: file, tool: 'write', baseline: { kind: 'missing' }, turn: 1, step: 1 })
+        ev('tool/call', { turn: 1, step: 1, callId: 'w1', name: 'write', arguments: '{}' })
+        ev('tool/result', { turn: 1, step: 1, message: { id: 'r1', role: 'tool', toolCallId: 'w1', content: [], isError: false } })
+      }
+      ev('step/end', { turn: 1, step: 1 })
+      const checkpointStep = writeFirst ? 4 : 3
+      for (let n = 2; n < checkpointStep; n += 1) { ev('step/start', { turn: 1, step: n }); ev('step/end', { turn: 1, step: n }) }
+      ev('step/start', { turn: 1, step: checkpointStep })
+      assert.equal(s.inCheckpointStep, true, '应进入检查点步')
+      ev('plugin:timeline/tree', treeRecord(doneTasks, { receipt: { tasks: ['k'] }, seq }).data)
+      ev('step/end', { turn: 1, step: checkpointStep })
+      return s
+    }
+    // 未写任何文件就声明 done → not-attributable → missed-commitment
+    const bad = run(normalizeConfig(baseCfg), env)
+    assert.equal(bad.pendingPause.reason, 'missed-commitment')
+    assert.match(bad.pendingPause.detail, /out\.txt.*not-attributable/)
+    assert.deepEqual(bad.lastSettlement.board.unverifiedDone.map(x => x.id), ['k'])
+    assert.deepEqual(bad.lastSettlement.board.declaredDone, ['k'])
+    assert.deepEqual(bad.lastSettlement.board.verifiedDone, [])
+    // 第 1 步经 write intent 有效交付该文件：delivered 记入真实哈希；检查点步 done 卡命中 → verifiedDone，不暂停
+    const good = run(normalizeConfig(baseCfg), env, { writeFirst: true })
+    assert.notEqual(good.delivered[pathKey(file)], undefined)
+    assert.ok(good.delivered[pathKey(file)].includes(realHash()))
+    assert.equal(good.pendingPause, null)
+    assert.deepEqual(good.lastSettlement.board.verifiedDone, ['k'])
+    assert.deepEqual(good.lastSettlement.board.unverifiedDone, [])
+    assert.equal(good.barrenStreak, 1)
+    // 重启/重载：回放期（env.replaying=true 或 deliveredRecovered=false 且 delivered 为空）→ unverifiableDone，不暂停
+    const degradedState = { ...createInitialState(normalizeConfig(baseCfg)), deliveredRecovered: false }
+    let s = degradedState
+    let seq = 100
+    const ev = (type, data) => { seq += 1; s = reduce(s, { type, seq, time: seq, data }, normalizeConfig(baseCfg), env) }
+    ev('step/start', { turn: 1, step: 1 }); ev('step/end', { turn: 1, step: 1 })
+    ev('step/start', { turn: 1, step: 2 }); ev('step/end', { turn: 1, step: 2 })
+    ev('step/start', { turn: 1, step: 3 })
+    ev('plugin:timeline/tree', treeRecord(doneTasks, { receipt: { tasks: ['k'] }, seq }).data)
+    ev('step/end', { turn: 1, step: 3 })
+    assert.equal(s.pendingPause, null, '重启后失败核验只提示不暂停')
+    assert.deepEqual(s.lastSettlement.board.unverifiableDone.map(x => x.id), ['k'])
+    assert.deepEqual(s.lastSettlement.board.unverifiedDone, [])
+    assert.equal(s.lastSettlement.board.unverifiableDone[0].reason, 'unverified-after-restart')
+    // 判定用 recovered = env.replaying !== true && state.deliveredRecovered !== false
+    assert.equal(s.lastBoardAudit.unverifiableDone.length, 1)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })

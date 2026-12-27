@@ -267,6 +267,7 @@ test('toConfig 与 normalizeDraft 往返并输出完整 volatile 字段', () => 
   })
   const config = toConfig(draft)
   assert.deepEqual(Object.keys(config).sort(), [
+    'boardMaxTargetsPerTask', 'boardVerification', 'checkpointSource',
     'deliverableRoots', 'exemptKinds', 'firstCheckpointSteps', 'ignoredRoots', 'maxBarrenCheckpoints',
     'maxCheckpointsPerTurn', 'maxHashFileBytes', 'maxStepsPerTurn', 'mode', 'noProgressPauseAfter',
     'pauseGoalRounds', 'pauseOnMissedCommitment', 'pauseOnMissingReport', 'pauseOnNeedUser',
@@ -639,13 +640,14 @@ test('RuleForm 缺 form / state / mutate 时显示可用性提示', () => {
 test('RuleFormPage ready 时渲染全部分组与字段，不出现 enabled 开关与错误', () => {
   const { first: output, loaded } = mountPage(readyForm())
   const text = collectText(output).join(' ')
-  for (const title of ['运行模式', '检查点与步数阈值', '暂停条件', '豁免、交付与忽略路径', '提示词与语言']) {
+  for (const title of ['运行模式', '检查点来源', '检查点与步数阈值', '暂停条件', '豁免、交付与忽略路径', '提示词与语言']) {
     assert.ok(text.includes(title), `应渲染分组「${title}」`)
   }
-  assert.equal(collectTypes(output).filter((type) => type === 'section').length, 5)
+  assert.equal(collectTypes(output).filter((type) => type === 'section').length, 6)
   const ids = findNodes(output, (node) => node.type === 'input' || node.type === 'select' || node.type === 'textarea').map((node) => node.props.id)
   for (const id of [
-    'dle-mode', 'dle-firstCheckpointSteps', 'dle-repeatIntervalSteps', 'dle-maxStepsPerTurn',
+    'dle-mode', 'dle-checkpointSource', 'dle-boardVerification', 'dle-boardMaxTargetsPerTask',
+    'dle-firstCheckpointSteps', 'dle-repeatIntervalSteps', 'dle-maxStepsPerTurn',
     'dle-maxCheckpointsPerTurn', 'dle-maxBarrenCheckpoints', 'dle-noProgressPauseAfter',
     'dle-pauseOnMissedCommitment', 'dle-pauseOnMissingReport', 'dle-pauseOnNeedUser', 'dle-pauseGoalRounds',
     'dle-exempt-research', 'dle-exempt-readonly', 'dle-exempt-debug', 'dle-deliverableRoots',
@@ -657,11 +659,11 @@ test('RuleFormPage ready 时渲染全部分组与字段，不出现 enabled 开�
   assert.equal(new Set(ids).size, ids.length, '同一实例内各控件 id 应互不重复')
   assert.ok(ids.every((id) => /^dle-inst\d+-/.test(id)), '控件 id 应带本实例前缀')
   const checkboxes = findNodes(output, (node) => node.type === 'input' && node.props.type === 'checkbox')
-  assert.equal(checkboxes.length, 9, '应为 4 个暂停开关 + 3 个豁免 + 2 个提示词开关')
+  assert.equal(checkboxes.length, 10, '应为 4 个暂停开关 + 1 个看板核验开关 + 3 个豁免 + 2 个提示词开关')
   assert.ok(!checkboxes.some((node) => /enabled|enable/i.test(String(node.props.id))), '不应出现 enabled 开关')
   assert.ok(!text.includes('启用插件'))
   const numbers = findNodes(output, (node) => node.type === 'input' && node.props.inputMode === 'numeric')
-  assert.equal(numbers.length, 7, '六个步数阈值 + maxHashFileBytes 共七个数字输入')
+  assert.equal(numbers.length, 8, '六个步数阈值 + maxHashFileBytes + boardMaxTargetsPerTask 共八个数字输入')
   assert.ok(numbers.every((node) => node.props.type === 'text'), '数字输入统一用 type=text')
   // 初始无未保存修改：保存与还原禁用，状态文案为「没有修改」
   const buttons = findNodes(output, (node) => node.type === 'button')
@@ -698,7 +700,11 @@ test('初始值与占位提示按字段渲染', () => {
   const mode = findNodes(output, (node) => node.type === 'select' && node.props.id === resolveId(output, 'dle-mode'))[0]
   assert.equal(mode.props.value, 'report')
   const options = findNodes(output, (node) => node.type === 'option').map((node) => node.props.value)
-  assert.deepEqual(options, ['observe', 'report', 'enforce', 'auto', 'zh', 'en'])
+  assert.deepEqual(options, ['observe', 'report', 'enforce', 'report', 'timeline', 'auto', 'zh', 'en'])
+  const source = findNodes(output, (node) => node.type === 'select' && node.props.id === resolveId(output, 'dle-checkpointSource'))[0]
+  assert.equal(source.props.value, 'report')
+  assert.equal(byId(output, 'dle-boardVerification').props.checked, true)
+  assert.equal(byId(output, 'dle-boardMaxTargetsPerTask').props.value, '8')
   const text = collectText(output).join(' ')
   assert.ok(text.includes(bundle.UI_zh.modeDetailReport))
   assert.ok(text.includes(bundle.UI_zh.enabledNote))
@@ -874,7 +880,8 @@ test('保存提交 ops 与基线 revision，成功后更新基线并显示已保
     op: 'set',
     path: [],
     value: {
-      mode: 'enforce', firstCheckpointSteps: 30, repeatIntervalSteps: 10, maxStepsPerTurn: 120,
+      mode: 'enforce', checkpointSource: 'report', boardVerification: true, boardMaxTargetsPerTask: 8,
+      firstCheckpointSteps: 30, repeatIntervalSteps: 10, maxStepsPerTurn: 120,
       maxCheckpointsPerTurn: 8, maxBarrenCheckpoints: 4, noProgressPauseAfter: 2,
       pauseOnMissedCommitment: true, pauseOnMissingReport: true, pauseOnNeedUser: true, pauseGoalRounds: true,
       exemptKinds: ['research', 'readonly', 'debug'],
@@ -1045,7 +1052,7 @@ test('RuleFormSection 通过 useConfigForm 取快照并透传 mutate 渲染完�
   const text = collectText(output).join(' ')
   assert.ok(text.includes(bundle.UI_zh.settingsTitle))
   assert.ok(text.includes(bundle.UI_zh.settingsHint))
-  assert.equal(findNodes(output, (node) => node.type === 'section').length, 5)
+  assert.equal(findNodes(output, (node) => node.type === 'section').length, 6)
   assert.equal(findNodes(output, (node) => node.type === 'form').length, 1)
   byId(output, 'dle-mode').props.onChange({ target: { value: 'enforce' } })
   // 组件由加载时闭包引用同一 React 运行时，需要再次 settle 才会重渲染
@@ -1276,10 +1283,10 @@ test('React 缺失时 apply 安全返回且不注册任何东西', () => {
 test('英文真实字典可渲染全部分组与说明', () => {
   const { first: output } = mountPage(readyForm(), { dict: bundle.UI_en })
   const text = collectText(output).join(' ')
-  for (const title of ['Run mode', 'Checkpoints and step thresholds', 'Pause conditions', 'Exemptions, deliverables and ignored paths', 'Prompt and language']) {
+  for (const title of ['Run mode', 'Checkpoint source', 'Checkpoints and step thresholds', 'Pause conditions', 'Exemptions, deliverables and ignored paths', 'Prompt and language']) {
     assert.ok(text.includes(title), `应渲染英文分组「${title}」`)
   }
-  assert.equal(collectTypes(output).filter((type) => type === 'section').length, 5)
+  assert.equal(collectTypes(output).filter((type) => type === 'section').length, 6)
   assert.ok(text.includes(bundle.UI_en.noChange))
   assert.ok(text.includes(bundle.UI_en.enabledNote))
 })
@@ -1425,4 +1432,59 @@ test('enabledNote 准确区分 enabled 字段与插件管理器行开关', () =>
   assert.match(en, /enabled field in the configuration file/)
   assert.match(en, /plugin manager row switch/)
   assert.match(en, /Neither is edited in this form/)
+})
+
+test('checkpointSource / boardVerification / boardMaxTargetsPerTask：草稿规整、往返、校验与编辑', () => {
+  // normalizeDraft：非法 checkpointSource 回退 report；boardMaxTargetsPerTask 越界回退字符串 8；布尔容错
+  const fallback = normalizeDraft({ checkpointSource: 'xxx', boardVerification: 'yes', boardMaxTargetsPerTask: 99 })
+  assert.equal(fallback.checkpointSource, 'report')
+  assert.equal(fallback.boardVerification, true)
+  assert.equal(fallback.boardMaxTargetsPerTask, '8')
+  assert.equal(normalizeDraft({ boardMaxTargetsPerTask: 0 }).boardMaxTargetsPerTask, '8')
+  assert.equal(normalizeDraft({ boardMaxTargetsPerTask: 1 }).boardMaxTargetsPerTask, '1')
+  assert.equal(normalizeDraft({ boardMaxTargetsPerTask: 32 }).boardMaxTargetsPerTask, '32')
+  const timeline = normalizeDraft({ checkpointSource: 'timeline', boardVerification: false, boardMaxTargetsPerTask: 16 })
+  assert.equal(timeline.checkpointSource, 'timeline')
+  assert.equal(timeline.boardVerification, false)
+  assert.equal(timeline.boardMaxTargetsPerTask, '16')
+  // toConfig 输出规范值，且与宿主 normalizeConfig 一致
+  const config = toConfig(timeline)
+  assert.equal(config.checkpointSource, 'timeline')
+  assert.equal(config.boardVerification, false)
+  assert.equal(config.boardMaxTargetsPerTask, 16)
+  assert.equal(toConfig(normalizeDraft({ checkpointSource: 'bogus' })).checkpointSource, 'report')
+  assert.equal(normalizeConfig(config).boardMaxTargetsPerTask, 16)
+  // cloneDraft 保留三键
+  const copy = cloneDraft(timeline)
+  assert.deepEqual(copy, timeline)
+  // validateDraft：1–32 边界与 errBoardMaxTargets
+  const ok = normalizeDraft({})
+  assert.deepEqual(validateDraft(ok), {})
+  for (const good of ['1', '32', ' 8 ', 1, 32]) {
+    assert.equal(validateDraft({ ...ok, boardMaxTargetsPerTask: good }).boardMaxTargetsPerTask, undefined, `${String(good)} 应合法`)
+  }
+  for (const bad of ['0', '33', '99', '-1', '1.5', 'abc', '', '  ', '1e1', '0x10', '01', null, undefined, NaN, 0, 33, 2.5, true]) {
+    assert.equal(validateDraft({ ...ok, boardMaxTargetsPerTask: bad }).boardMaxTargetsPerTask, 'errBoardMaxTargets', `${String(bad)} 应报 errBoardMaxTargets`)
+  }
+  // 界面：新分组可选 timeline 并编辑三个字段，保存输出到 toConfig
+  const form = readyForm()
+  const { first, render } = mountLive(form)
+  let output = first
+  const sectionTitles = collectText(output).join(' ')
+  assert.ok(sectionTitles.includes(bundle.UI_zh.secBoard))
+  byId(output, 'dle-checkpointSource').props.onChange({ target: { value: 'timeline' } })
+  output = render()
+  byId(output, 'dle-boardVerification').props.onChange({ target: { checked: false } })
+  output = render()
+  byId(output, 'dle-boardMaxTargetsPerTask').props.onChange({ target: { value: '99' } })
+  output = render()
+  assert.equal(byId(output, 'dle-boardMaxTargetsPerTask').props['aria-invalid'], 'true')
+  assert.ok(collectText(output).join(' ').includes(bundle.UI_zh.errBoardMaxTargets))
+  assert.equal(findButtons(output, 'submit')[0].props.disabled, true, '非法草稿禁用保存')
+  byId(output, 'dle-boardMaxTargetsPerTask').props.onChange({ target: { value: '16' } })
+  output = render()
+  assert.equal(byId(output, 'dle-checkpointSource').props.value, 'timeline')
+  assert.equal(byId(output, 'dle-boardVerification').props.checked, false)
+  assert.equal(byId(output, 'dle-boardMaxTargetsPerTask').props.value, '16')
+  assert.equal(findButtons(output, 'submit')[0].props.disabled, false)
 })
