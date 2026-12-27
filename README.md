@@ -36,7 +36,7 @@
 
 ## 安装
 
-**环境要求**：Node.js `>=22.19.0`，DSH `>=0.3.0-rc.4 <0.4.0`（`engines.dsh`），并已安装宿主提供的 `@deepseek-ai/schemastery`（peer 依赖）。
+**环境要求**：Node.js `>=22.19.0`，DSH `>=0.3.0-rc.4 <0.4.0`（`engines.dsh`），并已安装宿主提供的 `@deepseek-ai/schemastery`（peer 依赖）。注：当前 0.4.0-rc.1 因宿主以 `includePrerelease:true` 判定而被放行并通过真机复测，但 0.4.0 正式版会判不满足此范围（见下文“测试状态”）。
 
 **方式一：插件管理器（推荐）**
 
@@ -84,6 +84,8 @@ dsh plugin --profile web add dsh-loop-escape
 - 已在 DSH 0.3.0-rc.5 上本地安装 0.2.0 并验证看板检查点主路径：经桌面插件管理器从 tarball 装入 desktop profile；配置界面第六组「检查点来源」可渲染并热保存为 `timeline`；真实会话的检查点消息随即切为【loop-escape 看板检查点】；此来源下调用 `loop_escape_report` 被拒；`timeline_tasks` 更新树的 `plugin:timeline/tree` 被插件监听并计入实质更新，下一次检查点文案输出「上一次检查点核验（…）：已确认 done 0 张…」结算摘要。切回 `report` 后恢复自检文案。
 - 仍未端到端验证：goal 自动轮的 `goals.pause` 交互、上下文压缩后的提醒、用户问答恢复事件、重启后的日志重建与写入归属；这些分支由单元测试或静态代码覆盖。配置界面已在实际 DSH Web 页面中目视验证默认渲染（第六组「检查点来源」等新字段）与热保存写盘，双主题样式与冲突提示未逐一走查。
 - 已在 DSH 0.3.0-rc.5 真实会话中复测 OPS 写入归属与看板核验：重新打包安装含 `onOpsWriteStart` 的 0.2.0 后，将 `checkpointSource` 设为 `timeline`、`deliverableRoots` 设为非空的交付目录（`ops-retest-out`），`run_code` 内直接调用 `ops_write_file` 新建、`ops_edit_file` 追加写入该目录内文件，并建带 `target:` 绑定的 done 卡——下一检查点结算文案显示「已确认 done 1 张 / 已确认交付的卡片：card-ops」，`verifiedDone` 真机成立；同时复现了目标缺失、目标被 `ignoredRoots` 忽略、目标在交付根外三种 `unverifiedDone` 判定。`ops_bash` 直写的文件未被确认，但当时因重装 tarball 后本会话条目重建（`deliveredRecovered=false`），归因为 `unverified-after-restart`（重启降级）而非直接的 `not-attributable`。复测后已恢复默认配置（`report`、`deliverableRoots` 为空、`firstCheckpointSteps` 20、`repeatIntervalSteps` 10）。仍未端到端实测：timeline 模式下 enforce 违规暂停、`/timeline` 导入恢复的树与 `select`/`import`/`remove` 事件、Timeline 关闭时的行为，以及被白名单排除的 `ops_replace`/`ops_copy`/`ops_move`/`ops_remove`/`ops_batch`/`ops_bash` 的直接 `not-attributable` 判定，仅由单测覆盖（见方案 §7.2 与 §8.6）。
+
+- 已在 DSH 0.4.0-rc.1（桌面宿主 @deepseek-ai/dsh-desktop 0.4.0-rc.1，2026-12-27）上真机复测兼容性，结论「工作正常，但 0.4.0 正式版需先放宽 `engines.dsh` 声明」：① 0.4 启动期仍校验 `engines.dsh`，但以 `semver.satisfies(version, range, {includePrerelease:true})` 判定，`>=0.3.0-rc.4 <0.4.0` 对 `0.4.0-rc.1` 返回 true 故被放行；`0.4.0` 正式版返回 false 会触发 skip/disable（包声明本轮未改）。② 插件用到的宿主接口（Cordis 4.3.0、schemastery 3.21 `.volatile()`、`tools.register` per-agent scope、`settings.configure`、`systemPrompt.section`、`agents.get/list`、`goals.get/pause`、`agent.cancel`、`session/event`、`agent/pre-step`、`fs/{write,edit,delete}-intent`、`tool/call`/`tool/result`、`tool/ptc-dispatch*`、`plugin:timeline/*` 含 receipt、客户端 `__ModuleLoader__`/`configForms`/`slots`/`locale`）在 0.4.0-rc.1 源码中均存在；0.4 升级指南条目插件均未触达。③ 真机往返：report 模式 2 次检查点注入 + 2 次 `loop_escape_report` accepted；热保存切换 `timeline` + `deliverableRoots: [ops-retest-out]` 后文案切为【loop-escape 看板检查点】，`ops_write_file`/`ops_edit_file` 写入的 done 卡判 verifiedDone（已确认 done 1 张/已确认交付的卡片 card-ops），缺失目标与 `dist` 忽略目标判 unverifiedDone，`ops_bash` 直写因 `deliveredRecovered=false` 归 unverified-after-restart；timeline 模式下报告被拒；验证后已恢复默认配置（`cordis.patch.yml` 与测试前备份逐字节一致）。未实测：0.4.0 正式版、timeline 模式 enforce 暂停、白名单外工具直接 not-attributable、`select`/`import`/`remove` 与 Timeline 关闭时行为。
 
 ## 已知边界
 
